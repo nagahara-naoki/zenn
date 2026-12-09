@@ -1,133 +1,100 @@
 ---
-title: "Requestの読み取りとResponseの組み立て"
+title: "RequestとResponseの扱い方"
 ---
 
-Web API の仕事はリクエストから必要なデータを取り出し、処理結果に応じたレスポンスを返すことです。Hono の Handler ではこの入出力をすべて `Context`（`c`）経由で扱います。
+Handler の仕事は届いたリクエストから値を取り出し、適切なステータスコードと形式のレスポンスを返すことです。Hono の `c.req` とレスポンスメソッドの基本に加え、Hono v5 で厳格化された型と挙動を確認します。
 
-`c.req` による入力の読み取りと `c.json()` などによるレスポンス生成の基本を整理します。Hono v5 では `c.req.json()` や `c.req.query()` の型がより厳密になったため、その理由もあわせて確認します。
+## リクエストデータの読み取り
 
-## HonoRequestと生のRequest
-
-`c.req` は Web 標準の `Request`（`c.req.raw`）を薄く包んだ `HonoRequest` です。よく使うメソッドは次のとおりです。
-
-| 取り出したいもの | メソッド | 戻り値のポイント（Hono v5） |
-|---|---|---|
-| パスパラメータ | `c.req.param('id')` | `string`（引数なしで全パラメータのオブジェクト） |
-| クエリ文字列 | `c.req.query('q')` | `string \| undefined`（引数なしは `Record<string, string \| undefined>`） |
-| 同名クエリ（配列） | `c.req.queries('tag')` | `string[] \| undefined` |
-| ヘッダー | `c.req.header('Authorization')` | `string \| undefined`（大文字小文字を区別しない） |
-| JSON ボディ | `await c.req.json()` | `Promise<unknown>`（型引数 `<T>` を渡せる） |
-| テキスト / フォーム | `await c.req.text()` / `parseBody()` | 文字列やフォームデータ（ファイル含む） |
-| 元の Request | `c.req.raw` | Web 標準の `Request` インスタンス |
-
-## クエリ文字列とヘッダー
-
-クエリ文字列の値はすべて文字列として届きます。`?page=2` でも数値の `2` ではなく文字列の `"2"` です。
+Hono の `c.req` は標準の `Request` をラップし、クエリ・ヘッダー・JSON ボディなどを短い記述で取り出せるようにします。
 
 ```ts
-app.get('/tasks', (c) => {
-  const completed = c.req.query('completed'); // string | undefined
-  const tags = c.req.queries('tag'); // string[] | undefined
+import { Hono } from 'hono';
 
-  // 引数なしでまとめて取得する場合も、値は string | undefined
-  const query = c.req.query();
-  const keyword = query.q ?? '';
+const app = new Hono();
 
-  return c.json({ completed, tags, keyword });
+app.post('/memos', async (c) => {
+  const tag = c.req.query('tag');                // string | undefined
+  const tags = c.req.queries('tag');             // string[] | undefined
+  const auth = c.req.header('Authorization');    // 大文字・小文字を区別しない
+  const body: unknown = await c.req.json();      // v5 では unknown 型
+
+  return c.json({ tag, tags, hasAuth: Boolean(auth), body }, 201);
 });
 ```
 
-Hono v5 から、引数なしの `c.req.query()` は `Record<string, string | undefined>` を返します。キーが存在しない可能性を型レベルで明示することで、`query.q.trim()` のような実行時エラーをコンパイル時に防げるようになりました。
+JSON 以外のボディもメソッドを切り替えるだけで扱えます。プレーンテキストなら `await c.req.text()`、HTML フォームやファイル送信（`multipart/form-data`）なら `await c.req.parseBody()`、元の標準オブジェクトが欲しいときは `c.req.raw` を参照します。
 
-ヘッダーを読むときは `c.req.header('Authorization')` のように名前を指定します。引数なしで全ヘッダーを取得すると、キーはすべて小文字になります。
+### Hono v5での変更点（unknown・クエリ型・ボディキャッシュ）
 
-## JSONボディの読み取り
+Hono v5 では型安全性とメモリ効率を高める3つの変更が入りました。
 
-タスク作成のようにクライアントから JSON を受け取るときは `await c.req.json()` を使います。
+- `c.req.json()` の戻り値が `Promise<any>` から `Promise<unknown>` に変わりました。型を決め打ちせず、第7章の Zod バリデーションで検証してから使う流れを徹底できます。
+- 引数なしの `c.req.query()` と `c.req.queries()` の戻り値がそれぞれ `Record<string, string | undefined>` と `Record<string, string[] | undefined>` になりました（`noUncheckedIndexedAccess` との整合性を確保）。
+- `HonoRequest` がボディを単一のキャッシュ（テキストまたはバイト列）で保持するようになり、`c.req.json()` を複数回呼んでも同じオブジェクト参照を返します。
 
-```ts
-type CreateTaskInput = {
-  title: string;
-};
+## レスポンスの組み立てとステータスコード
 
-app.post('/tasks', async (c) => {
-  // v5 では型引数なしだと unknown になる
-  const raw = await c.req.json();
-
-  // 一時的に型引数を渡すこともできるが、実行時の検証はされない
-  const body = await c.req.json<CreateTaskInput>();
-
-  return c.json({ received: raw, title: body.title }, 201);
-});
-```
-
-Hono v5 で **`c.req.json()` の戻り値が `Promise<any>` から `Promise<unknown>` に変わった**のには理由があります。ネットワーク越しに届く JSON は実行時に何が入っているか保証できないため、検証なしで `body.title` と書いてコンパイルが通るのは危険だからです。
-
-ここでは読み取りの仕組みをつかむために `c.req.json<T>()` も紹介しますが、実務では第7章で学ぶ Zod バリデーションと `c.req.valid('json')` を使って実行時の検証と型付けを同時に行います。
-
-## HonoRequestのボディキャッシュ
-
-Web 標準の生の `Request`（`c.req.raw`）はボディがストリームになっており、一度読み切ると消費されます。一方で Hono の `HonoRequest` は Middleware（バリデーションなど）と Handler の両方で安全にボディを扱えるよう、内部でボディを単一のソース（テキストまたはバイト列）としてキャッシュします。
+レスポンスを返すときは、データ形式に合ったヘルパーメソッドを選び、第2引数で HTTP ステータスコードを指定します。
 
 ```mermaid
 flowchart LR
-  Raw["c.req.raw<br/>Web標準 Request<br/>(ストリームは1回消費)"] --> Cache["HonoRequest 内部キャッシュ<br/>単一ソース(text / bytes)を保持"]
-  Cache --> J["c.req.json()<br/>同一オブジェクトを返す"]
-  Cache --> T["c.req.text()"]
-  Cache --> V["c.req.valid('json')<br/>Validator経由の検証済み値"]
+  H["Handler"] --> J["c.json(data, 200 / 201)<br/>application/json"]
+  H --> T["c.text(str, 200)<br/>text/plain"]
+  H --> B["c.body(null, 204)<br/>204 No Content"]
+  H --> R["c.redirect('/login', 302)<br/>Location ヘッダー"]
 ```
 
-同じ JSON ボディを何度もパースし直す必要はありません。検証済みデータが必要なら Validator を通し、手元の Handler 内で使うなら変数へ受けて再利用します。`c.req.raw` を直接消費したあとに `c.req.json()` を呼ぶとストリーム消費済みで失敗するため、読み取りは `c.req` に統一します。
-
-## Responseの組み立て
-
-Hono のレスポンス用メソッドは適切な `Content-Type` ヘッダーを付けた Web 標準 `Response` を返します。
-
-| メソッド | 主な用途 | 例 |
-|---|---|---|
-| `c.json(data, status, headers)` | JSON API レスポンス | `return c.json({ task }, 201)` |
-| `c.text(text, status)` | プレーンテキスト | `return c.text('ok')` |
-| `c.html(html, status)` | HTML 文字列や JSX | `return c.html('<h1>Tasks</h1>')` |
-| `c.body(data, status)` | 204 No Content やバイナリ | `return c.body(null, 204)` |
-| `c.redirect(url, status)` | リダイレクト（既定 302） | `return c.redirect('/docs', 301)` |
-
-ステータスコードやヘッダーは、`c.json(body, 201, { 'X-Resource': 'task' })` のようにまとめて渡す方法と、`c.status(201)` や `c.header(...)` で事前に設定する方法の2通りがあります。RPC クライアントへステータスコードの型を正確に伝えたい場合は、第16章で見るように `c.json(body, 201)` と第2引数で明示するのがおすすめです。
-
-:::message alert
-Hono v5 では `c.json(undefined)` や関数・`Symbol` など JSON にシリアライズできない値を渡すと、Web 標準の `Response.json()` と同じく **`TypeError` がスロー**されます。空ボディを返したい場合は `c.body(null, 204)` を使ってください。
-:::
-
-## Cookieの読み書き
-
-Cookie は `hono/cookie` ヘルパーで扱えます。認証用途で使う場合は `httpOnly`、`secure`、`sameSite` の指定が欠かせません。
-
 ```ts
-import { getCookie, setCookie } from 'hono/cookie';
-
-app.get('/preferences', (c) => {
-  const theme = getCookie(c, 'theme') ?? 'light';
-  return c.json({ theme });
+app.get('/health', (c) => {
+  c.header('Cache-Control', 'no-store');
+  return c.json({ status: 'ok' }, 200);
 });
 
-app.post('/preferences', (c) => {
+app.delete('/memos/:id', (c) => {
+  return c.body(null, 204);
+});
+```
+
+よく使うステータスコードの使い分けは次のとおりです。
+
+| コード | 意味 | 主な使いどころ |
+|---|---|---|
+| `200 OK` | 成功（ボディあり） | `GET` の取得、`PATCH` / `PUT` の更新結果 |
+| `201 Created` | 新規作成に成功 | `POST` によるリソース作成 |
+| `204 No Content` | 成功（ボディなし） | `DELETE` の完了 |
+| `400 Bad Request` | 入力不正 | バリデーション失敗、不正な JSON |
+| `401` / `403` | 未認証 / 権限不足 | トークン欠落（401）、他人のリソース操作（403） |
+| `404 Not Found` | 対象なし | 指定 ID のデータが存在しない |
+
+:::message
+Hono v5 では `c.json(undefined)` や関数・Symbol のように JSON 化できない値を渡すと `TypeError` が投げられます。空のレスポンスを返したいときは `c.body(null, 204)` を明示してください。
+:::
+
+## Cookieとヘッダーの操作
+
+レスポンスヘッダーは `c.header('X-Request-Id', id)` で追加でき、第3引数 `{ append: true }` を渡すと同名のヘッダーを上書きせず追記できます。Cookie は `hono/cookie` のヘルパーを使うと属性指定を安全に書けます。
+
+```ts
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+
+app.post('/theme', (c) => {
   setCookie(c, 'theme', 'dark', {
     httpOnly: true,
     secure: true,
     sameSite: 'Lax',
     path: '/',
+    maxAge: 60 * 60 * 24,
   });
-  return c.json({ ok: true });
+  return c.json({ current: getCookie(c, 'theme') });
+});
+
+app.delete('/theme', (c) => {
+  deleteCookie(c, 'theme', { path: '/' });
+  return c.body(null, 204);
 });
 ```
 
-改ざん検知が必要な署名付き Cookie（`setSignedCookie()` / `getSignedCookie()`）では、Hono v5 から Cookie 名と値の両方をまとめて署名する仕様になり、別名の Cookie への差し替え攻撃を防げるようになっています。
+署名付き Cookie（`setSignedCookie` / `getSignedCookie`）も用意されています。Hono v5 では署名対象に Cookie の値だけでなく Cookie 名も含まれるようになり、別名 Cookie への差し替え攻撃を防ぎます（v4 以前で発行した署名付き Cookie は検証に失敗するため再発行が必要です）。
 
-## Hono CLIでのPOST確認
-
-`hono request` は `-X` でメソッド、`-d` で JSON ボディを指定できます。オブジェクトや配列の JSON を渡すと `Content-Type: application/json` が自動で付くため、確認が軽快です。
-
-```sh
-pnpm hono request /tasks -X POST -d '{"title":"Requestを読む"}'
-```
-
-次章では `Context` のもう2つの柱である `Bindings`・`Variables` と、共通処理を整理する Middleware を学びます。
+次章ではリクエスト処理の前後に横断的な処理を差し込む Middleware と、Handler 間でデータを共有する Context の型設計を学びます。

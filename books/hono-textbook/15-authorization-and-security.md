@@ -1,150 +1,82 @@
 ---
-title: "認可とAPIセキュリティ"
+title: "認可とセキュリティ対策"
 ---
 
-前章でログインしているユーザー（`c.var.currentUser`）を特定する認証が完成しました。しかし認証だけではユーザー A がユーザー B のタスク ID を指定して `PATCH /tasks/:id` や `DELETE /tasks/:id` を実行できてしまいます。
+認証が「誰か」を確かめる処理なら、**認可（Authorization）** は「その人にこの操作を許すか」を判定する処理です。ここでは 401 と 403 の切り分け、所有者チェックとロール制御、さらに Hono 標準のセキュリティ Middleware を整理します。
 
-誰がどの操作を行ってよいかを制御する **認可（Authorization）** を実装し、さらに本番運用に欠かせない API セキュリティの基本（CORS、セキュリティヘッダー、ボディサイズ制限、シークレット管理）を整理します。
+## 401と403の使い分けと認可フロー
 
-## 認証（401）と認可（403）の二段構え
+認証と認可は失敗時のステータスコードを明確に分けます。
 
-認証と認可は役割が異なり、返す HTTP ステータスコードも分かれます。
+- `401 Unauthorized`：トークンがない、期限切れ、署名不正など「誰か特定できない」状態。
+- `403 Forbidden`：誰かは分かっているが、管理者権限がない・他人のリソースを編集しようとしたなど「許可されない」状態。
 
 ```mermaid
 flowchart TD
-  Req["HTTP Request"] --> Auth{"1. 認証チェック (requireAuth)<br/>有効なJWTがあるか?"}
-  Auth -->|"No"| E401["401 UNAUTHORIZED<br/>ログインが必要・トークン無効"]
-  Auth -->|"Yes (currentUser確定)"| Authz{"2. 認可チェック<br/>所有者か / 必要なロールを持つか?"}
-  Authz -->|"No"| E403["403 FORBIDDEN<br/>(存在秘匿が必要な場合は 404)"]
-  Authz -->|"Yes"| OK["業務処理を実行 → 200 / 201 / 204"]
+  Req["Request"] --> A{"JWT 検証 OK?"}
+  A -- "NG" --> R401["401 Unauthorized"]
+  A -- "OK" --> B{"ロール または 所有者一致?"}
+  B -- "NG" --> R403["403 Forbidden"]
+  B -- "OK" --> OK["Handler 実行 (200 / 204)"]
 ```
 
-- 認証（Authentication）：あなたは誰か（失敗時は `401 Unauthorized`）
-- 認可（Authorization）：あなたはこのリソースを操作してよいか（失敗時は `403 Forbidden`。他人のリソースの存在自体を悟らせたくない場合は `404 Not Found`）
+## ロール認可と所有者チェック
 
-## tasksテーブルのユーザー分離
-
-タスクと所有者を結びつけるため、`tasks` テーブルに `user_id` カラムを追加します。
-
-```sql:migrations/0003_add_user_id_to_tasks.sql
-ALTER TABLE tasks ADD COLUMN user_id TEXT NOT NULL DEFAULT '';
-CREATE INDEX IF NOT EXISTS idx_tasks_user_id_created_at
-  ON tasks (user_id, created_at DESC);
-```
-
-一覧取得（`GET /tasks`）では必ず `WHERE user_id = ?` を条件に含め、自分のタスクだけを返します。クライアントから送られた `userId` クエリは信用せず、所有者 ID は必ず認証済みコンテキスト `c.var.currentUser.id` から渡します。
-
-## Service層での所有者チェック
-
-詳細取得・更新・削除では対象タスクの `task.userId` が操作ユーザーと一致するか（または管理者ロールか）を `TaskService` で検証します。
-
-```ts:src/services/task-service.ts
-import { AppError } from '../errors';
-import type { User } from '../types/user';
-
-const assertCanAccessTask = (task: Task, actor: User) => {
-  if (actor.role === 'admin') return;
-  if (task.userId !== actor.id) {
-    throw new AppError(403, 'FORBIDDEN', 'You do not have access to this task');
-  }
-};
-```
-
-このチェックを `getById`、`update`、`remove` のすべてに適用します。
+ロール単位の制御は再利用できる Middleware に切り出し、個々のリソースに対する所有者チェックは Service 層（または Handler）で実施します。
 
 ```ts
-async getById(id: string, actor: User) {
-  const task = await repo.findById(id);
-  if (!task) {
-    throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found');
-  }
-  assertCanAccessTask(task, actor);
-  return task;
-}
-```
-
-:::message
-ID に UUID を使っていても、他人の ID を指定したときに `403` を返すとその ID が実在すること自体が推測されます。高い秘匿性が求められる API では、Repository 段階で `WHERE id = ? AND user_id = ?` と絞り込み、見つからなければ一律 `404 TASK_NOT_FOUND` を返す設計も有力です。本書ではテストと学習のわかりやすさのため、所有者違反を `403 FORBIDDEN` として明示的に扱います。
-:::
-
-## ロールベース認可（RBAC）のMiddleware
-
-管理者専用エンドポイントのようにルート単位でロールを制限したい場合は、再利用できる Middleware ファクトリを用意します。
-
-```ts:src/middleware/require-role.ts
 import { createMiddleware } from 'hono/factory';
-import { AppError } from '../errors';
-import type { AppEnv } from '../types/env';
-import type { UserRole } from '../types/user';
+import { AppError } from './errors';
+import type { JwtUser } from './auth';
 
-export const requireRole = (...allowedRoles: UserRole[]) => {
-  return createMiddleware<AppEnv>(async (c, next) => {
-    const user = c.var.currentUser;
-    if (!allowedRoles.includes(user.role)) {
-      throw new AppError(403, 'FORBIDDEN', 'Insufficient permissions');
+type AuthVars = { Variables: { user: JwtUser } };
+
+export const requireRole = (...roles: JwtUser['role'][]) =>
+  createMiddleware<AuthVars>(async (c, next) => {
+    if (!roles.includes(c.var.user.role)) {
+      throw new AppError(403, 'FORBIDDEN', 'この操作を実行する権限がありません');
     }
     await next();
   });
+
+// 所有者チェックの例（管理者か作成者本人のみ削除を許可）
+export const assertCanDelete = (user: JwtUser, ownerId: string) => {
+  if (user.role !== 'admin' && user.sub !== ownerId) {
+    throw new AppError(403, 'FORBIDDEN', '他人のメモは削除できません');
+  }
 };
 ```
 
-`requireAuth` の後ろに並べて登録するだけで、認証とロール認可を宣言的に組み合わせられます。
+URL に他人の ID を渡してアクセスを試みる攻撃（IDOR / BOLA）を防ぐため、取得・更新・削除のすべての操作で `ownerId === c.var.user.sub`（あるいは SQL の `WHERE id = ? AND owner_id = ?`）を欠かさず検証します。
+
+## Hono標準のセキュリティMiddleware
+
+Web API として公開するときに最低限入れておきたい防御は、Hono の組み込み Middleware で数行ずつ追加できます。
 
 ```ts
-app.get('/admin/stats', requireAuth, requireRole('admin'), (c) => {
-  return c.json({ ok: true });
-});
-```
-
-## APIを守るセキュリティ対策
-
-認証・認可に加えて、Hono の組み込み Middleware と運用設定で防御線を整えます。
-
-### 1. CORSの許可オリジン明示
-
-`origin: '*'` と `credentials: true` の併用はブラウザ仕様上もセキュリティ上も危険です。許可するフロントエンドのオリジンを環境変数から明示します。
-
-```ts
-app.use('/api/*', (c, next) => {
-  const allowed = c.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim());
-  const middleware = cors({
-    origin: (origin) => (allowed.includes(origin) ? origin : ''),
-    allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization'],
-  });
-  return middleware(c, next);
-});
-```
-
-### 2. セキュリティヘッダーとリクエストサイズ上限
-
-`secureHeaders()` と `bodyLimit()` をグローバルに適用します。`bodyLimit` の超過時は統一エラー形式の `413` を返します。
-
-```ts
-import { bodyLimit } from 'hono/body-limit';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
-import { createErrorResponse } from './errors';
+import { bodyLimit } from 'hono/body-limit';
+import { csrf } from 'hono/csrf';
+
+const app = new Hono();
 
 app.use('*', secureHeaders());
-app.use(
-  '*',
-  bodyLimit({
-    maxSize: 64 * 1024, // 64KB
-    onError: (c) =>
-      c.json(
-        createErrorResponse('HTTP_ERROR', 'Request body too large'),
-        413,
-      ),
-  }),
-);
+app.use('/api/*', cors({ origin: ['https://app.example.com'], credentials: true }));
+app.use('/api/*', bodyLimit({ maxSize: 1024 * 100 })); // 100KB 上限
+app.use('/api/*', csrf({ origin: 'https://app.example.com' }));
 ```
 
-### 3. Cookie認証時のCSRF対策
+それぞれの役割は次のとおりです。
 
-本書の API は `Authorization: Bearer` ヘッダーを使うためブラウザによる自動送信（CSRF）を受けにくい構造ですが、Cookie ベースのセッションやトークン認証を併用する場合は Hono 組み込みの `csrf()` Middleware（`hono/csrf`）と `SameSite=Lax` / `Strict` 属性を必ず組み合わせます。
+| Middleware | 防ぐリスクとポイント |
+|---|---|
+| `secureHeaders()` | `X-Content-Type-Options` や `X-Frame-Options` など主要なセキュリティヘッダーを自動付与 |
+| `cors()` | 許可するフロントエンドのオリジンを明示（`credentials: true` と `origin: '*'` は併用しない） |
+| `bodyLimit()` | 巨大なリクエストボディによるメモリ枯渇（DoS）を防止 |
+| `csrf()` | Cookie 認証を使う際のクロスサイトリクエストフォージェリを `Origin` 検査で防止 |
 
-### 4. レート制限とSecrets管理
+さらに公開 API では Cloudflare の Rate Limiting や WAF を前段に置くと、ブルートフォース攻撃やスパイク通信からアプリを守れます。
 
-`/auth/login` のような認証エンドポイントは総当たり攻撃の対象になるため、本番環境では Cloudflare WAF / Rate Limiting Rules などで試行回数を制限します。また、`JWT_SECRET` などの秘密値はコードや `wrangler.jsonc` にコミットせず `wrangler secret put` で管理し、`.dev.vars` は `.gitignore` に登録します。
-
-ここから最終の第5部に入ります。次章ではここまで作った型安全なサーバー定義をクライアントとテストへそのまま共有する Hono RPC と `testClient()` を学びます。
+これで第4部の実務機能が一通り揃いました。次章から第5部に入り、Hono ならではの強みである型安全な RPC クライアント（`hc`）から順に、OpenAPI・マルチランタイム・リアルタイム通信・Hono JSX & Signals までを学びます。

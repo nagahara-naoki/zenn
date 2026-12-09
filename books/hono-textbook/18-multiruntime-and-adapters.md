@@ -1,125 +1,70 @@
 ---
-title: "マルチランタイムと@hono/*アダプター設計"
+title: "マルチランタイム対応とv5アダプター構成"
 ---
 
-ここまで Cloudflare Workers と D1 を主な実行環境としてタスク管理 API を育ててきました。Hono の大きな強みは同じアプリケーション本体を Node.js、Bun、Deno、Vercel、AWS Lambda などへそのまま持ち出せる点にあります。
+Hono のアプリ本体は Web 標準 API（`Request` / `Response`）だけで動くため、エントリーポイントを数行差し替えるだけで Cloudflare Workers・Node.js・Bun・Deno・AWS Lambda・Vercel へそのまま展開できます。ここではマルチランタイム設計の基本と、Hono v5 で大きく変わったアダプターパッケージ構成を整理します。
 
-ただし何の設計もせずどこでも動くわけではありません。Hono v5 で再編された **`@hono/*` アダプターパッケージ** の全体像と、ランタイム固有の差異をアプリの端へ閉じ込める設計を学びます。
+## 1つのapp.tsを複数ランタイムで動かす
 
-## 共通化できるコアとランタイム差が出る境界
-
-Hono が吸収してくれるのは、HTTP リクエストのルーティングとレスポンス生成です。一方、サーバーの起動処理、環境変数の読み方、データベース接続、ファイルシステム、WebSocket のアップグレード処理はランタイムごとに異なります。
+アプリ本体（`src/app.ts`）には特定ランタイムの API（Node.js の `fs` や `process` など）を持ち込まず、`export const app = new Hono()...` の形で分離します。
 
 ```mermaid
-flowchart TB
-  Core["共通コア (src/app.ts)<br/>createApp(deps) → Hono App (app.fetch)"]
-  Core --> CF["Cloudflare Workers<br/>src/entry-workers.ts<br/>export default app"]
-  Core --> Node["Node.js 22.12+<br/>src/entry-node.ts<br/>@hono/node-server serve()"]
-  Core --> Bun["Bun<br/>src/entry-bun.ts<br/>export default app / Bun.serve()"]
-  Core --> Deno["Deno<br/>src/entry-deno.ts<br/>Deno.serve(app.fetch)"]
+flowchart LR
+  App["src/app.ts<br/>純粋な Web 標準 API"] --> CF["Cloudflare Workers<br/>export default app"]
+  App --> Node["Node.js<br/>@hono/node-server"]
+  App --> Bun["Bun<br/>export default app"]
+  App --> Deno["Deno<br/>Deno.serve(app.fetch)"]
 ```
 
-第11章で導入した `createApp()` と Repository インターフェースは、テストのためだけでなくマルチランタイム移植の境界としてもそのまま機能します。
+各ランタイムのエントリーポイントは数行で書けます。
 
-## Hono v5の@hono/*アダプター分離
+```ts
+// Cloudflare Workers / Bun
+import { app } from './app';
+export default app;
 
-Hono v4 では `hono/bun` や `hono/cloudflare-workers` のように本体に同梱されていたランタイム別アダプターが、**Hono v5 ではすべて独立した `@hono/*` パッケージへ分離**されました。
-
-| 実行環境 | v5 のパッケージ名 | 主な用途 |
-|---|---|---|
-| Cloudflare Workers | `@hono/cloudflare-workers` | `upgradeWebSocket()` 等の Workers 固有ヘルパー |
-| Node.js（22.12+） | `@hono/node-server` | HTTP サーバー起動 `serve()`、`serveStatic()` |
-| Bun | `@hono/bun` | `serveStatic()`、`upgradeWebSocket()` |
-| Deno | `@hono/deno` | `serveStatic()`、`upgradeWebSocket()` |
-| Vercel | `@hono/vercel` | `handle()` アダプター |
-| AWS Lambda / Lambda@Edge | `@hono/aws-lambda` / `@hono/lambda-edge` | Lambda イベント変換 `handle()` |
-| Netlify | `@hono/netlify` | Netlify Functions アダプター |
-| Service Worker | `@hono/service-worker` | `fire(app)` |
-
-:::message
-`hono/cloudflare-pages` は v5 で廃止されました。Cloudflare 公式の推奨に従い、Cloudflare Workers（静的配信が必要な場合は Workers Static Assets）を使用します。`hono/adapter`（`env()` と `getRuntimeKey()`）は引き続き `hono` 本体に残っています。
-:::
-
-## ランタイムごとのエントリーポイント
-
-アプリケーション本体を `src/app.ts` に閉じ込めれば、各ランタイム向けのエントリーポイントは数行で書けます。
-
-### Cloudflare Workers
-
-```ts:src/entry-workers.ts
-import { createApp } from './app';
-import { createD1TaskRepository } from './repositories/d1-task-repository';
-
-export default {
-  fetch(request: Request, env: CloudflareBindings, ctx: ExecutionContext) {
-    const app = createApp({
-      taskRepo: createD1TaskRepository(env.DB),
-      jwtSecret: env.JWT_SECRET,
-    });
-    return app.fetch(request, env, ctx);
-  },
-};
-```
-
-### Node.js（22.12 以上・ESM）
-
-```ts:src/entry-node.ts
+// Node.js（pnpm add @hono/node-server）
 import { serve } from '@hono/node-server';
-import { createApp } from './app';
-import { createInMemoryTaskRepository } from './repositories/task-repository';
+import { app } from './app';
+serve({ fetch: app.fetch, port: 3000 });
 
-const jwtSecret = process.env.JWT_SECRET;
-if (!jwtSecret) {
-  throw new Error('JWT_SECRET is required');
-}
-
-const app = createApp({
-  taskRepo: createInMemoryTaskRepository(), // 実務では Postgres / SQLite 実装へ差し替え
-  jwtSecret,
-});
-
-serve({ fetch: app.fetch, port: 3000 }, (info) => {
-  console.log(`Server running at http://localhost:${info.port}`);
-});
+// Deno
+import { app } from './app';
+Deno.serve(app.fetch);
 ```
 
-### Bun / Deno
+## 環境変数の安全な読み取り（hono/adapter）
 
-```ts:src/entry-deno.ts
-import { createApp } from './app';
-// ... 依存を組み立てて app を生成
-Deno.serve({ port: 3000 }, app.fetch);
-```
-
-```ts:src/entry-bun.ts
-import { createApp } from './app';
-// ... 依存を組み立てて app を生成
-export default {
-  port: 3000,
-  fetch: app.fetch,
-};
-```
-
-## hono/adapterによる環境変数の共通取得
-
-Handler や Middleware の中で `c.env.JWT_SECRET ?? process.env.JWT_SECRET` のように書くとランタイム知識が漏れます。エントリーポイントから `config` を注入するのが最もきれいですが、どうしても Handler 側から環境変数へ横断アクセスしたい場合は本体に同梱されている `hono/adapter` の `env()` を使います。
+Cloudflare Workers は `c.env`、Node.js は `process.env`、Deno は `Deno.env` と、環境変数の取得方法はランタイムごとに異なります。`hono/adapter` の `env(c)` を使えば、どの環境でも同じ書き方で値を取得できます。
 
 ```ts
 import { env, getRuntimeKey } from 'hono/adapter';
 
 app.get('/runtime', (c) => {
-  const { APP_ENV } = env<{ APP_ENV?: string }>(c);
+  const { API_ENV } = env<{ API_ENV?: string }>(c);
   return c.json({
     runtime: getRuntimeKey(), // 'workerd' | 'node' | 'bun' | 'deno' など
-    appEnv: APP_ENV ?? 'development',
+    apiEnv: API_ENV ?? 'development',
   });
 });
 ```
 
-## 移植しやすいHonoアプリを守る3つのルール
+## Hono v5で変わったアダプター構成（@hono/* へ分離）
 
-1. 暗号化は Node の `crypto` を避けて `crypto.subtle`、ID 生成は `crypto.randomUUID()`、HTTP 通信は `fetch()` と Web 標準 API を優先します。
-2. DB・ストレージ・キューは Repository インターフェースの後ろに隠し、`D1Database` や `fs` を Service や Handler へ持ち込みません。
-3. 最初から全ランタイム対応を目指さず、まず主戦場（本書では Cloudflare Workers）で堅実に作り、環境差のある部分の境界だけを明確にしておきます。
+Hono v5 ではコアパッケージを約46%軽量化するため、ランタイム固有のアダプター群が `hono/*` から独立した `@hono/*` パッケージへ移されました。`hono/adapter`（`env` や `getRuntimeKey`）だけは引き続きコアに残っています。
 
-次章では通常の「1リクエスト1レスポンス」を超えた通信方式である Streaming・SSE・WebSocket を扱います。
+| Hono v4 のインポート | Hono v5 のパッケージ | 備考 |
+|---|---|---|
+| `hono/cloudflare-workers` | `@hono/cloudflare-workers` | 静的配信や WebSocket など |
+| `hono/bun` | `@hono/bun` | `serveStatic` や `upgradeWebSocket` |
+| `hono/deno` | `@hono/deno` | `serveStatic` や `upgradeWebSocket` |
+| `hono/vercel` | `@hono/vercel` | `handle(app)` |
+| `hono/aws-lambda` | `@hono/aws-lambda` | `handle(app)` |
+| `hono/netlify` / `hono/service-worker` | `@hono/netlify` / `@hono/service-worker` | `app.fire()` も後者へ移行 |
+| `hono/cloudflare-pages` | 廃止（代替なし） | Workers + Static Assets へ移行 |
+
+:::message
+Cloudflare Pages 向けアダプター（`hono/cloudflare-pages`）は v5 で削除されました。新規構築では Cloudflare Workers（静的ファイルが必要な場合は Workers Static Assets）を使います。
+:::
+
+次章では通常の JSON 応答を越えて、生成 AI の逐次出力やリアルタイム通知に使う Streaming・SSE・WebSocket の実装を学びます。

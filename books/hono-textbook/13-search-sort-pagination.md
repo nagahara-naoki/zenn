@@ -1,159 +1,74 @@
 ---
-title: "検索・絞り込み・並び替え・ページネーション"
+title: "検索・ソート・ページネーションの設計"
 ---
 
-タスクが数件のうちは `SELECT * FROM tasks` で全件返しても問題ありません。しかし件数が数百・数千に増えると、全件取得はレスポンスサイズ・メモリ・UI 描画のすべてを圧迫します。
+データ件数が増えたとき、一覧 API が全件を返し続けるとレスポンスもメモリも膨らみます。クエリパラメータを Zod で安全に受け取り、ホワイトリストで並び順を制御して、メタ情報付きの統一形式で返す基本パターンを整理します。
 
-`GET /tasks` に検索（`q`）・絞り込み（`completed`）・並び替え（`sort` / `order`）・ページネーション（`limit` / `offset`）を安全に組み込みます。
+## クエリパラメータの設計と検証
 
-## クエリパラメータからレスポンスまでの流れ
+検索（`q`）、並び替え（`sort` / `order`）、ページ分割（`page` / `limit`）のすべてにデフォルト値と上限を設定します。
 
-クエリ文字列は常に文字列かつ未検証の外部入力として届きます。SQL に直接埋め込む前に、Zod スキーマで型変換と上限チェックを行い、並び替えカラムはホワイトリストで制御します。
+```ts
+import { z } from 'zod';
 
-```mermaid
-flowchart LR
-  Query["GET /tasks?q=hono&completed=false&sort=createdAt&limit=20"] --> Zod["Zod スキーマ<br/>coerce・上限・enum検証"]
-  Zod --> Service["TaskService<br/>検索条件をそのまま渡す"]
-  Service --> Repo["D1TaskRepository<br/>WHERE(bind) + ホワイトリスト ORDER BY"]
-  Repo --> Res["200 OK<br/>{ tasks: [...], meta: { total, limit, offset, hasMore } }"]
-```
-
-## Zodによるクエリスキーマ定義
-
-`limit` に上限を設けないと、`?limit=999999` のようなリクエストで DoS に近い負荷が掛かります。`sort` と `order` は `z.enum()` で許可する値だけを厳格に列挙します。
-
-```ts:src/schemas/task.ts
-export const listTasksQuerySchema = z.object({
-  q: z.string().trim().max(100).optional(),
-  completed: z
-    .enum(['true', 'false'])
-    .transform((value) => value === 'true')
-    .optional(),
-  sort: z.enum(['createdAt', 'updatedAt', 'title']).default('createdAt'),
+export const listQuerySchema = z.object({
+  q: z.string().trim().max(50).optional(),
+  sort: z.enum(['createdAt', 'title']).default('createdAt'),
   order: z.enum(['asc', 'desc']).default('desc'),
+  page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
-  offset: z.coerce.number().int().min(0).default(0),
 });
-
-export type ListTasksQuery = z.infer<typeof listTasksQuerySchema>;
 ```
 
-`completed` に `z.coerce.boolean()` を使わず `z.enum(['true', 'false'])` を使っているのは実務上の見落としやすい挙動を避けるためです。JavaScript では `Boolean("false")` が `true` になるため、`z.coerce.boolean()` だと `?completed=false` が `true` に化けてしまいます。
+`limit` に上限（例：`max(100)`）を設けておくと、`?limit=999999` のような過剰リクエストで DB やメモリを圧迫される事故を防げます。
 
-## meta付き一覧レスポンス
+## SQLのORDER BYはホワイトリストで組み立てる
 
-一覧 API は配列だけを返す設計と異なり、ページネーション用の `meta` を併設しておくと、後からフロントエンドで「次へ」ボタンや総件数表示を足しても破壊的変更になりません。
+SQL のプリペアドステートメント（`?`）は **値** しかバインドできず、カラム名や `ASC` / `DESC` はバインドできません。入力文字列をそのまま SQL に結合すると SQL インジェクションの原因になるため、固定の対応表（ホワイトリスト）から安全に引きます。
 
-```ts:src/types/task.ts
-export type TaskListResult = {
-  tasks: Task[];
-  meta: {
-    total: number;
-    limit: number;
-    offset: number;
-    hasMore: boolean;
-  };
+```ts
+const SORT_COLUMNS = {
+  createdAt: 'created_at',
+  title: 'title',
+} as const;
+
+export const buildOrderBy = (sort: keyof typeof SORT_COLUMNS, order: 'asc' | 'desc') => {
+  const column = SORT_COLUMNS[sort];
+  const direction = order === 'asc' ? 'ASC' : 'DESC';
+  return `${column} ${direction}`;
 };
 ```
 
-## D1での動的条件とORDER BYの組み立て
+検索条件の `LIKE` 句は `?` で値をバインドし、取得件数と開始位置は `LIMIT ? OFFSET ?`（`offset = (page - 1) * limit`）で渡します。
 
-SQL のプレースホルダー（`?`）は値にしか使えず、**カラム名や `ASC` / `DESC` には使えません**。そのため、並び替えだけは Zod で検証した enum 値から固定文字列マップへ変換します。
+## itemsとmetaで一覧レスポンスを統一する
 
-```ts:src/repositories/d1-task-repository.ts
-import type { ListTasksQuery } from '../schemas/task';
-import type { TaskListResult } from '../types/task';
+一覧 API は配列を直接返すのではなく、`items` と `meta` を包んだオブジェクトにしておくと、あとから件数や次ページの有無を追加しても破壊的変更になりません。
 
-const SORT_COLUMN_MAP = {
-  createdAt: 'created_at',
-  updatedAt: 'updated_at',
-  title: 'title',
-} as const satisfies Record<ListTasksQuery['sort'], string>;
-
-const SORT_ORDER_MAP = {
-  asc: 'ASC',
-  desc: 'DESC',
-} as const satisfies Record<ListTasksQuery['order'], string>;
-
-const escapeLike = (value: string) => value.replace(/[\\%_]/g, '\\$&');
+```mermaid
+flowchart LR
+  Q["GET /memos?q=hono&sort=title&page=2&limit=10"] --> V["Zod 検証<br/>デフォルト値と上限を適用"]
+  V --> SQL["WHERE + 安全な ORDER BY<br/>LIMIT / OFFSET + COUNT(*)"]
+  SQL --> Res["{ items: [...], meta: { page, limit, total, hasNext } }"]
 ```
-
-このマップを使って `findMany(query)` を実装します。`LIKE` 検索では `%` や `_` がワイルドカードとして解釈されるため、`escapeLike()` と `ESCAPE '\'` を組み合わせます。
 
 ```ts
-async findMany(query: ListTasksQuery): Promise<TaskListResult> {
-  const conditions: string[] = [];
-  const params: unknown[] = [];
+app.get('/memos', validate('query', listQuerySchema), async (c) => {
+  const { q, sort, order, page, limit } = c.req.valid('query');
+  const offset = (page - 1) * limit;
 
-  if (query.completed !== undefined) {
-    conditions.push('completed = ?');
-    params.push(query.completed ? 1 : 0);
-  }
+  // Repository から該当ページと総件数を取得する想定
+  const { items, total } = await repo.search({ q, orderBy: buildOrderBy(sort, order), limit, offset });
 
-  if (query.q) {
-    conditions.push("title LIKE ? ESCAPE '\\'");
-    params.push(`%${escapeLike(query.q)}%`);
-  }
-
-  const whereClause =
-    conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const sortColumn = SORT_COLUMN_MAP[query.sort];
-  const sortOrder = SORT_ORDER_MAP[query.order];
-
-  const countRow = await db
-    .prepare(`SELECT COUNT(*) AS total FROM tasks ${whereClause}`)
-    .bind(...params)
-    .first<{ total: number }>();
-
-  const total = Number(countRow?.total ?? 0);
-
-  const { results } = await db
-    .prepare(
-      `SELECT id, title, completed, created_at, updated_at
-       FROM tasks
-       ${whereClause}
-       ORDER BY ${sortColumn} ${sortOrder}, id ASC
-       LIMIT ? OFFSET ?`,
-    )
-    .bind(...params, query.limit, query.offset)
-    .all<TaskRow>();
-
-  return {
-    tasks: results.map(toTask),
-    meta: {
-      total,
-      limit: query.limit,
-      offset: query.offset,
-      hasMore: query.offset + results.length < total,
-    },
-  };
-}
+  return c.json({
+    items,
+    meta: { page, limit, total, hasNext: offset + items.length < total },
+  });
+});
 ```
 
-`ORDER BY ${sortColumn} ${sortOrder}, id ASC` のように第2ソートキーへ一意な `id` を添えておくと、同じタイムスタンプを持つタスク同士の並び順がページをまたいで入れ替わるのを防げます。
+## オフセット方式とカーソル方式の選び方
 
-## ルートへの組み込みと動作確認
+ページ番号で移動する管理画面や検索結果には実装が単純なオフセット方式（`page` / `limit`）が向いています。一方、タイムラインのように新着が頻繁に差し込まれる大規模データでは、`OFFSET` のズレや読み飛ばしを避けるカーソル方式（`cursor=<最後のIDまたは日時>&limit=20`）を選びます。
 
-Handler 側は `validate('query', listTasksQuerySchema)` を挟むだけで済みます。
-
-```ts
-.get('/', validate('query', listTasksQuerySchema), async (c) => {
-  const query = c.req.valid('query');
-  const service = createTaskService(createD1TaskRepository(c.env.DB));
-  const result = await service.list(query);
-  return c.json(result);
-})
-```
-
-Hono CLI で検索・絞り込み・異常値（`limit=999`）の動きをまとめて確認できます。
-
-```sh
-pnpm hono request "/tasks?completed=false&q=D1&limit=10&offset=0"
-pnpm hono request "/tasks?limit=999" # 422 VALIDATION_ERROR
-```
-
-:::message
-データ件数が数万件を超えるような大規模コレクションでは、`OFFSET` が大きくなるほど DB が読み捨てる行数が増えて遅くなります。その場合は最後の要素の `(createdAt, id)` を基準にする Cursor ベースページネーションへ切り替える方法が標準的です。
-:::
-
-次章では今の「誰でも全タスクを見られる状態」を脱し、ユーザー認証と JWT の発行・検証を実装します。
+次章では API に「誰からのリクエストか」を識別する JWT 認証（`hono/jwt`）を組み込みます。

@@ -1,167 +1,116 @@
 ---
-title: "実行時バリデーションとZod"
+title: "入力バリデーションとZod設計"
 ---
 
-第5章で見たとおり、Hono v5 の `c.req.json()` は `Promise<unknown>` を返します。TypeScript の型はコンパイル時にしか存在せず、実行時にクライアントがどんな JSON を送ってくるかは保証できないからです。
+Hono v5 では `c.req.json()` が `unknown` を返すようになりました。外部から届く JSON やクエリは型どおりとは限らないため、Handler の手前で検証して型を確定させる層が必要です。ここでは Zod と `@hono/zod-validator` を使った最小の検証パターンを学びます。
 
-コンパイル時の型と実行時バリデーションの境界を明確にし、**Zod** と **`@hono/zod-validator`** を使って検証と型推論を1か所に統一する方法を学びます。
+## バリデーションをMiddlewareに置く理由
 
-## TypeScriptの型と外部入力の境界
-
-型アサーション（`as`）や型引数で `c.req.json<CreateTaskInput>()` と書いても、それは開発者が TypeScript に型を宣言しただけです。クライアントが `{ "title": 123 }` や `{}` を送ってくれば、実行時にそのまま通過し、思わぬ箇所で例外が起きます。
+リクエスト検証を各 Handler の先頭で `if` 文として書き始めると、ビジネスロジックと入力チェックが混ざり、エラー形式もバラバラになります。`@hono/zod-validator` を Middleware として挟めば、不正な入力を手前で止め、通過したデータだけを型付きで Handler へ渡せます。
 
 ```mermaid
 flowchart LR
-  Input["外部入力 (unknown)<br/>JSON / Query / Param / Header"] --> Boundary["Validator 境界<br/>Zod スキーマで実行時検証"]
-  Boundary -->|"検証失敗"| Err["422 Validation Error<br/>統一エラーJSONを返す"]
-  Boundary -->|"検証成功"| Valid["c.req.valid(...)<br/>実行時保証 ＋ TypeScript型"]
-  Valid --> Handler["Handler / Service<br/>安全な型として扱う"]
+  Req["HTTP Request<br/>unknown な入力"] --> V["zValidator('json', schema)"]
+  V -- "検証 NG" --> E["400 VALIDATION_ERROR<br/>統一エラー形式"]
+  V -- "検証 OK" --> H["Handler<br/>c.req.valid('json') で型確定"]
 ```
 
-API 設計では境界で1回だけ検証し、その内側では検証済みの型だけを扱います。Hono には薄い組み込みの `validator()`（`hono/validator`）がありますが、項目が増えると手書きの `typeof` チェックが煩雑になります。そこで実務ではスキーマ定義から検証と TypeScript 型を同時生成できる Zod を組み合わせます。
+## パッケージ導入と最小構成
 
-## Zodと@hono/zod-validatorの導入
+まず `zod` と `@hono/zod-validator` を追加します。
 
-必要なパッケージをインストールします。
-
-```sh
+```bash
 pnpm add zod @hono/zod-validator
 ```
 
-タスクの作成・更新・パスパラメータに使うスキーマを `src/schemas/task.ts` にまとめます。
-
-```ts:src/schemas/task.ts
-import { z } from 'zod';
-
-export const taskParamSchema = z.object({
-  id: z.string().min(1, 'Task id is required'),
-});
-
-export const createTaskSchema = z.object({
-  title: z
-    .string()
-    .trim()
-    .min(1, 'Title is required')
-    .max(100, 'Title must be 100 characters or less'),
-});
-
-export const updateTaskSchema = z
-  .object({
-    title: z
-      .string()
-      .trim()
-      .min(1, 'Title is required')
-      .max(100, 'Title must be 100 characters or less')
-      .optional(),
-    completed: z.boolean().optional(),
-  })
-  .refine(
-    (data) => data.title !== undefined || data.completed !== undefined,
-    { message: 'At least one field must be provided' },
-  );
-
-export type CreateTaskInput = z.infer<typeof createTaskSchema>;
-export type UpdateTaskInput = z.infer<typeof updateTaskSchema>;
-```
-
-`z.infer<typeof ...>` を使うことで、スキーマと TypeScript の型定義の二重管理をなくせます。`trim()` を入れておけば、空白だけのタイトルも `min(1)` で確実に弾けます。
-
-## zValidatorによるルート検証
-
-`zValidator(target, schema)` は Middleware としてルートの途中に差し込みます。検証に通った値だけは後続の Handler から `c.req.valid(target)` で型付きのまま取り出せます。
+スキーマを定義し、`zValidator('json', schema)` をルートの途中に差し込みます。検証に成功した値には `c.req.valid('json')` でアクセスでき、TypeScript の型が自動で推論されます。
 
 ```ts
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
-import { createTaskSchema, taskParamSchema, updateTaskSchema } from './schemas/task';
+import { z } from 'zod';
+
+const createMemoSchema = z.object({
+  title: z.string().trim().min(1, 'タイトルは必須です').max(100),
+  pinned: z.boolean().default(false),
+});
 
 const app = new Hono();
 
-app.post('/tasks', zValidator('json', createTaskSchema), (c) => {
-  const input = c.req.valid('json'); // { title: string }
-  return c.json({ input }, 201);
+app.post('/memos', zValidator('json', createMemoSchema), (c) => {
+  const input = c.req.valid('json'); // { title: string; pinned: boolean }
+  return c.json({ id: crypto.randomUUID(), ...input }, 201);
 });
-
-app.patch(
-  '/tasks/:id',
-  zValidator('param', taskParamSchema),
-  zValidator('json', updateTaskSchema),
-  (c) => {
-    const { id } = c.req.valid('param'); // { id: string }
-    const input = c.req.valid('json');   // { title?: string; completed?: boolean }
-    return c.json({ id, input });
-  },
-);
 ```
 
-`zValidator` がサポートする対象（`target`）は次の6種類です。
+`zValidator` の第1引数（ターゲット）を切り替えるだけで、リクエストの各部位を同じ要領で検証できます。
 
-| `target` | 検証対象 | 実務での注意点 |
+| ターゲット | 対象データ | よくある用途 |
 |---|---|---|
-| `'json'` | JSON ボディ | リクエストに `Content-Type: application/json` が必要 |
-| `'query'` | クエリ文字列 | 値はすべて文字列で届くため、数値は `z.coerce.number()` で変換する |
-| `'param'` | パスパラメータ | ルート定義の `:id` とキー名を一致させる |
-| `'form'` | フォームデータ | `application/x-www-form-urlencoded` / `multipart/form-data` |
-| `'header'` | リクエストヘッダー | キー名は必ず小文字で定義する（例：`idempotency-key`） |
-| `'cookie'` | Cookie | 値が存在しない場合は `optional()` にする |
+| `'json'` | JSON ボディ | `POST` / `PATCH` の入力ペイロード |
+| `'query'` | クエリ文字列 | 検索語・並び替え・ページ番号 |
+| `'param'` | パスパラメータ | UUID や数値 ID の形式チェック |
+| `'header'` / `'cookie'` / `'form'` | ヘッダー・Cookie・フォーム | カスタムヘッダーやフォーム送信の検証 |
 
-:::message
-`zValidator('json', ...)` をテストするときに `Content-Type: application/json` ヘッダーを付け忘れると、ボディがパースされず空オブジェクト `{}` として検証されます。テストでも必ず `Content-Type` を明示します。
-:::
+## エラーレスポンスを統一する共通ラッパー
 
-## 検証エラー形式の統一
+`zValidator` のデフォルトのエラー応答は Zod の内部構造をそのまま返します。本書ではすべてのエラーを `{ error: { code, message, details? } }` に統一したいので、第3引数フックを1か所のヘルパー関数に閉じ込めます。
 
-デフォルトの `zValidator` は検証失敗時に Zod の生オブジェクトをステータス `400` で返します。ライブラリの内部構造をそのまま外へ出すとクライアントが扱いにくいため、第3引数のフックを使ってエラー形式を整えます。
-
-```ts:src/lib/validator.ts
-import type { Context } from 'hono';
+```ts
 import { zValidator } from '@hono/zod-validator';
+import type { ValidationTargets } from 'hono';
 import type { ZodType } from 'zod';
 
-type Target = 'json' | 'query' | 'param' | 'form' | 'header' | 'cookie';
-
-export const validate = <T extends ZodType>(target: Target, schema: T) => {
-  return zValidator(target, schema, (result, c: Context) => {
+export const validate = <
+  T extends keyof ValidationTargets,
+  S extends ZodType,
+>(
+  target: T,
+  schema: S,
+) =>
+  zValidator(target, schema, (result, c) => {
     if (!result.success) {
       return c.json(
         {
           error: {
             code: 'VALIDATION_ERROR',
-            message: 'Invalid request',
-            details: result.error.issues.map((issue) => ({
-              path: issue.path.join('.'),
-              message: issue.message,
+            message: '入力内容に誤りがあります',
+            details: result.error.issues.map((i) => ({
+              path: i.path.join('.'),
+              message: i.message,
             })),
           },
         },
-        422,
+        400,
       );
     }
   });
-};
 ```
 
-小さなラッパー `validate()` を作っておくと、全ルートで検証失敗時のステータスコード（`422`）とレスポンス構造が自動的にそろいます。
+この `validate('json', schema)` を使えば、どのエンドポイントでも同じエラー JSON が返り、クライアント側のエラー処理が単純になります。
 
-```json
-{
-  "error": {
-    "code": "VALIDATION_ERROR",
-    "message": "Invalid request",
-    "details": [
-      {
-        "path": "title",
-        "message": "Title is required"
-      }
-    ]
-  }
-}
+## クエリ文字列とz.coerce
+
+URL のクエリパラメータはすべて文字列として届くため、数値や真偽値をそのまま `z.number()` で検証すると失敗します。件数やページ番号には `z.coerce.number()` を使って数値へ変換しながら範囲チェックします。
+
+```ts
+const listQuerySchema = z.object({
+  q: z.string().trim().max(50).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+app.get('/memos', validate('query', listQuerySchema), (c) => {
+  const { q, limit } = c.req.valid('query'); // limit は number
+  return c.json({ q: q ?? null, limit });
+});
 ```
 
-## Standard Schema
+:::message
+`z.coerce.boolean()` は空でない文字列をすべて `true` に変換するため、`'false'` も `true` になります。クエリの真偽値は `z.enum(['true', 'false']).transform((v) => v === 'true')` のように明示的に変換してください。
+:::
 
-Zod 以外にも Valibot や ArkType など複数のスキーマライブラリがあり、これらが共通仕様として実装しているのが **Standard Schema** です。Hono 周辺でも、Zod / Valibot / ArkType を同じ書き方で切り替えられる Middleware の `@hono/standard-validator`（`sValidator`）と、追加の Validator パッケージなしで Standard Schema を直接渡せる v5 の実験的機能 `defineHandler()`（`hono/handler`、第10章で紹介）が Standard Schema に対応しています。
+## Standard SchemaとHono v5の広がり
 
-本書の本編では OpenAPI 生成や Hono RPC との実績が豊富な Zod と `@hono/zod-validator` を一貫して使います。
+Zod 以外のバリデータ（Valibot や ArkType など）も共通仕様「Standard Schema」に対応しています。Hono v5 で実験的に追加された `hono/handler` の `defineHandler()` は Standard Schema を直接受け取れるため、アダプターなしで Zod スキーマを渡せるようになりました（詳しくは第10章で扱います）。
 
-次章ではバリデーションエラーだけでなく「404 Not Found」「認証エラー」「予期しない例外」までをひとつの仕組みにまとめる一貫した API エラー設計を整えます。
+次章ではバリデーション以外の例外（404・権限エラー・予期しない 500）を一元管理するエラー設計を学びます。

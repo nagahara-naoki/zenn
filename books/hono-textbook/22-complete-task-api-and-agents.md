@@ -1,182 +1,139 @@
 ---
-title: "タスク管理APIの統合とエージェント連携"
+title: "小さなAPIの統合とエージェント連携"
 ---
 
-ここまで、Routing、Middleware、Zod 検証、統一エラー、CRUD、テスト、3層分離、Cloudflare D1、検索・ページネーション、JWT 認証・認可、Hono RPC、OpenAPI、マルチランタイム、Streaming、そして Hono JSX と Signals までを積み上げてきました。
+ここまで1章1テーマで学んできた部品を、4つのエンドポイントだけを持つ小さなメモ API として1つに統合します。あわせて Hono v5 の柱である Agent-first ワークフロー（`@hono/cli` 1.0、`AGENTS.md`、`honojs/skills`）を使い、人間にも AI エージェントにも検証しやすい開発サイクルを組み立てます。
 
-すべての部品を1つの完成プロジェクトとしてつなぎ直し、さらに Hono v5 の特徴である **Agent-first 開発（`@hono/cli` 1.0・`AGENTS.md`・Hono Skills）** を組み込んだ検証ワークフローを仕上げます。
+## 4エンドポイントの最小メモAPI構成
 
-## 完成プロジェクトのディレクトリ構成
-
-最終的に、タスク管理 API は次のような見通しのよいディレクトリ構成に収まります。
-
-```text
-hono-task-api/
-├─ src/
-│  ├─ index.ts                     # Cloudflare Workers エントリーポイント
-│  ├─ app.ts                       # アプリ全体の組み立てと AppType エクスポート
-│  ├─ errors.ts                    # AppError と統一エラーレスポンス生成
-│  ├─ error-handlers.ts            # app.onError() / app.notFound()
-│  ├─ lib/
-│  │  ├─ password.ts               # Web Crypto PBKDF2 パスワードハッシュ
-│  │  └─ validator.ts              # 統一エラーを返す validate() ラッパー
-│  ├─ middleware/
-│  │  ├─ auth.ts                   # requireAuth (jwt() + currentUser 注入)
-│  │  └─ require-role.ts           # ロールベース認可 (RBAC)
-│  ├─ schemas/
-│  │  ├─ auth.ts                   # 登録・ログインの Zod スキーマ
-│  │  └─ task.ts                   # タスク作成・更新・検索クエリの Zod スキーマ
-│  ├─ routes/
-│  │  ├─ auth.ts                   # /auth/register, /auth/login
-│  │  ├─ me.ts                     # /me
-│  │  ├─ tasks.ts                  # /tasks CRUD + 検索・ページング
-│  │  └─ ui.tsx                    # /ui/* (Hono JSX 確認画面)
-│  ├─ services/
-│  │  ├─ auth-service.ts           # 登録・ログインの業務ルール
-│  │  └─ task-service.ts           # タスク操作と所有者認可ルール
-│  ├─ repositories/
-│  │  ├─ task-repository.ts        # TaskRepository 契約 + InMemory 実装
-│  │  ├─ d1-task-repository.ts     # Cloudflare D1 SQL 実装
-│  │  └─ d1-user-repository.ts     # ユーザー永続化の D1 実装
-│  └─ types/
-│     ├─ env.ts                    # AppEnv (Bindings + Variables)
-│     ├─ task.ts                   # Task / TaskListResult 型
-│     └─ user.ts                   # User / UserRole 型
-├─ migrations/
-│  ├─ 0001_create_tasks.sql
-│  ├─ 0002_create_users.sql
-│  └─ 0003_add_user_id_to_tasks.sql
-├─ test/
-│  ├─ task-service.test.ts         # Service 単体テスト（高速）
-│  ├─ tasks.test.ts                # app.request() / testClient() テスト
-│  └─ d1-task-repository.workers.test.ts # Workers + D1 統合テスト
-├─ AGENTS.md                       # コーディングエージェント向け指示書
-├─ package.json
-├─ tsconfig.json
-├─ vitest.workers.config.ts
-└─ wrangler.jsonc
-```
-
-## src/app.tsによる統合
-
-`src/app.ts` に、グローバル Middleware、エラーハンドラー、各機能ルートをチェーン接続でまとめます。
-
-```ts:src/app.ts
-import { Hono } from 'hono';
-import { bodyLimit } from 'hono/body-limit';
-import { cors } from 'hono/cors';
-import { logger } from 'hono/logger';
-import { requestId } from 'hono/request-id';
-import { secureHeaders } from 'hono/secure-headers';
-import { createErrorResponse } from './errors';
-import { errorHandler, notFoundHandler } from './error-handlers';
-import { authRoute } from './routes/auth';
-import { meRoute } from './routes/me';
-import { tasksRoute } from './routes/tasks';
-import type { AppEnv } from './types/env';
-
-export const createApp = () => {
-  const app = new Hono<AppEnv>();
-
-  app.use(logger());
-  app.use('*', requestId());
-  app.use('*', secureHeaders());
-  app.use(
-    '*',
-    bodyLimit({
-      maxSize: 64 * 1024,
-      onError: (c) =>
-        c.json(
-          createErrorResponse('HTTP_ERROR', 'Request body too large'),
-          413,
-        ),
-    }),
-  );
-  app.use('*', (c, next) => {
-    const origins = (c.env.ALLOWED_ORIGINS ?? 'http://localhost:5173')
-      .split(',')
-      .map((s) => s.trim());
-    return cors({
-      origin: (origin) => (origins.includes(origin) ? origin : ''),
-      allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization'],
-    })(c, next);
-  });
-
-  app.notFound(notFoundHandler);
-  app.onError(errorHandler);
-
-  const routes = app
-    .get('/health', (c) => c.json({ ok: true, requestId: c.var.requestId }))
-    .route('/auth', authRoute)
-    .route('/me', meRoute)
-    .route('/tasks', tasksRoute);
-
-  return routes;
-};
-
-export type AppType = ReturnType<typeof createApp>;
-```
-
-`src/index.ts` は `export const app = createApp(); export default app;` の2行だけに保ちます。型推論を活かすために、`.route()` チェーンの戻り値 `routes` を `createApp()` から返している点がポイントです。
-
-## Hono CLI 1.0によるシナリオ検証と差分チェック
-
-Hono v5 と同時に登場した `@hono/cli` 1.0 は人間にも AI コーディングエージェントにも使いやすい検証コマンド群を備えています。すべてのコマンドが開発サーバーを起動せずに直接アプリを実行し、機械判読しやすい JSON を返します。
+統合する API は次の4ルートだけに絞ります。これでヘルスチェック、JWT 認証、Zod バリデーション、層分離、統一エラー処理のすべてが一気通貫につながります。
 
 ```mermaid
 flowchart LR
-  Code["コード変更"] --> Routes["hono routes<br/>ルート一覧を確認"]
-  Routes --> Batch["hono batch -<br/>登録→ログイン→CRUD の<br/>連続シナリオを検証"]
-  Batch --> Diff["hono diff<br/>直前コミットとの<br/>応答差分を自動検出"]
-  Diff --> Test["pnpm test<br/>Vitest + Workers D1 テスト"]
+  C["Client / @hono/cli"] --> MW["secureHeaders + requestId"]
+  MW --> H["GET /health"]
+  MW --> A["POST /auth/token<br/>JWT 発行"]
+  MW --> Auth["requireAuth (JWT 検証)"]
+  Auth --> L["GET /memos<br/>一覧取得"]
+  Auth --> P["POST /memos<br/>Zod 検証 + 作成"]
+  L & P --> S["MemoService -> Repository"]
+  MW -. "例外発生時" .-> E["app.onError / app.notFound"]
 ```
 
-### 複数ステップを検証する `hono batch`
+## アプリ本体の組み立て（src/app.ts）
 
-`hono batch -` に JSONL を渡すと、前のステップのレスポンスから `save` で値（JWT トークンや作成されたタスク ID）を抜き出し、後続ステップのヘッダーやパスへ差し込みながら `expect` を検証できます。
+第6章〜第15章で作った Middleware・検証ヘルパー・エラーハンドラー・Service を1か所へ束ねます。依存する `MemoRepository` を引数で受け取れるようにしておくと、テストではメモリ実装、本番の `src/index.ts` では Cloudflare D1 実装を差し込めます。
 
-```sh
-pnpm hono batch - <<'EOF'
-{"method":"GET","path":"/health","expect":{"status":200,"body":{"ok":true}}}
-{"method":"POST","path":"/auth/register","body":{"email":"alice@example.com","password":"password123"},"expect":{"status":201}}
-{"method":"POST","path":"/auth/login","body":{"email":"alice@example.com","password":"password123"},"expect":{"status":200},"save":{"token":"accessToken"}}
-{"method":"POST","path":"/tasks","headers":{"Authorization":"Bearer {{token}}"},"body":{"title":"batchで検証"},"expect":{"status":201},"save":{"taskId":"task.id"}}
-{"method":"GET","path":"/tasks/{{taskId}}","headers":{"Authorization":"Bearer {{token}}"},"expect":{"status":200,"body":{"task":{"title":"batchで検証"}}}}
-EOF
+```ts
+import { Hono } from 'hono';
+import { secureHeaders } from 'hono/secure-headers';
+import { requestId } from 'hono/request-id';
+import { sign } from 'hono/jwt';
+import { z } from 'zod';
+import { validate } from './validate';
+import { requireAuth, type JwtUser } from './auth';
+import { registerErrorHandlers } from './errors';
+import { MemoService, type MemoRepository } from './memo-service';
+
+type AppEnv = {
+  Bindings: { JWT_SECRET: string };
+  Variables: { user: JwtUser };
+};
+
+const createMemoSchema = z.object({ title: z.string().trim().min(1).max(100) });
+
+export const createApp = (getRepo: (env: AppEnv['Bindings']) => MemoRepository) => {
+  const app = new Hono<AppEnv>();
+
+  app.use('*', secureHeaders());
+  app.use('*', requestId());
+  registerErrorHandlers(app);
+
+  const routes = app
+    .get('/health', (c) => c.json({ status: 'ok' }))
+    .post('/auth/token', async (c) => {
+      const now = Math.floor(Date.now() / 1000);
+      const accessToken = await sign(
+        { sub: 'user-1', role: 'member', iss: 'memo-api', aud: 'memo-client', iat: now, exp: now + 900 },
+        c.env.JWT_SECRET,
+        'HS256',
+      );
+      return c.json({ accessToken });
+    })
+    .use('/memos/*', requireAuth)
+    .get('/memos', async (c) => {
+      const items = await new MemoService(getRepo(c.env)).listMemos();
+      return c.json({ items });
+    })
+    .post('/memos', validate('json', createMemoSchema), async (c) => {
+      const memo = await new MemoService(getRepo(c.env)).createMemo(c.req.valid('json').title);
+      return c.json(memo, 201);
+    });
+
+  return routes;
+};
 ```
 
-### リファクタリング前後の差分を見る `hono diff`
+エントリーポイント（`src/index.ts`）では `D1MemoRepository` を渡してエクスポートし、RPC 用の型も公開します。
 
-リファクタリングを行ったあと `pnpm hono diff` を実行すると、一時的な git worktree を使って直前コミットのアプリと現在の作業ツリーの両方に GET リクエストを流し、レスポンスやルート一覧の差分（`added` / `removed` / `changed`）を報告してくれます。HTML ページやクライアント JSX を確認したいときは、happy-dom 上で JavaScript を実行できる `hono browse` も使えます。
+```ts
+import { createApp } from './app';
+import { D1MemoRepository } from './d1-memo-repository';
 
-## AGENTS.mdとHono Skills
+const app = createApp((env) => new D1MemoRepository(env.DB));
 
-コーディングエージェントと一緒に Hono プロジェクトを開発するときは、次の3点を整えておくと精度が上がります。
-
-1. プロジェクトルートに `AGENTS.md` を置き、エージェントがバックグラウンドの開発サーバーを起動して止まらないよう Hono CLI の利用を明記します（既存プロジェクトへは `npx @hono/cli agent-init` で自動追加できます）。
-   ```markdown:AGENTS.md
-   ## Hono CLI
-   Run `pnpm hono --help` first, and use Hono CLI (`hono routes`, `hono request`, `hono batch`, `hono diff`) instead of starting a dev server to verify changes.
-   ```
-2. Hono 公式リポジトリ `honojs/skills` が提供する Agent Skills（`hono`、`hono-jsx` など）を導入し、エージェントが v5 準拠の API 仕様と Hono CLI の使い方を正確に参照できるようにします。
-   ```sh
-   npx skills add honojs/skills
-   # または GitHub CLI: gh skill install honojs/skills hono
-   ```
-3. `hono.dev` は `/llms.txt`（一覧）、`/llms-full.txt`（全量）、各ページでの `Accept: text/markdown` ヘッダーに対応しているため、エージェントが最新の v5 仕様を軽量に取得できます。
-
-## 完成チェックリスト
-
-ローカルで次のコマンドがすべてエラーなく完了すれば、タスク管理 API は完成です。
-
-```sh
-pnpm wrangler d1 migrations apply hono-task-api-db --local
-pnpm cf-typegen
-pnpm exec tsc --noEmit
-pnpm test
-pnpm vitest run --config vitest.workers.config.ts
-pnpm hono routes
+export type AppType = typeof app;
+export default app;
 ```
 
-次章ではすでに Hono v4 を使っている方やネット上の v4 記事を読み解く方のために、『Hono v5 の変更点と v4 からの移行』を一望できる形でまとめます。
+## @hono/cli 1.0によるサーバーレス検証と差分検知
+
+アプリがまとまったら、`@hono/cli` 1.0 を使って開発サーバーを立ち上げずにルート一覧や一連のリクエストを検証します。すべてのコマンドが構造化された出力を返すため、シェルスクリプトや AI コーディングエージェントからそのまま結果を読めます。
+
+```bash
+# 登録されているルート一覧を確認
+pnpm exec hono routes
+
+# 複数リクエストを順番にバッチ実行（JSON で一括検証）
+pnpm exec hono batch --requests '[
+  {"path":"/health"},
+  {"path":"/memos"}
+]'
+
+# 現在の応答をスナップショット保存し、コード変更後に差分チェック
+pnpm exec hono snapshot save
+pnpm exec hono diff
+```
+
+`hono diff` はリファクタリング前後のステータスコードや JSON レスポンスの違いを即座に検出できるため、Vitest のテストと補完し合う強力な安全網になります。
+
+## AGENTS.mdとhonojs/skillsによるエージェント連携
+
+Hono v5 のテンプレート（`create-hono` v0.20 以降）には、プロジェクト直下へ `AGENTS.md` が同梱されます。さらに公式の Hono Skills を導入すると、エージェントが v4 時代の古い書き方（`hono/cloudflare-workers` や `c.json(undefined)` など）を誤って生成するのを防げます。
+
+```bash
+# Hono 公式の Agent Skills を導入
+npx skills add honojs/skills
+```
+
+```mermaid
+flowchart LR
+  Doc["AGENTS.md + honojs/skills<br/>v5規約・コマンドを共有"] --> Edit["コード編集"]
+  Edit --> Check["tsc --noEmit<br/>vitest run<br/>hono diff"]
+  Check -- "NG なら修正" --> Edit
+  Check -- "OK" --> Deploy["wrangler deploy"]
+```
+
+プロジェクト固有の規約も `AGENTS.md` に短く箇条書きしておくと、人間もエージェントも同じルールで開発できます。
+
+```markdown
+## 開発ルール
+- Hono v5（ESM 専用・Node.js 22.12+）を使う
+- ルートはメソッドチェーンで連結し `AppType` を維持する
+- エラーはすべて `{ error: { code, message, details? } }` で返す
+- 変更後は `pnpm exec tsc --noEmit`、`pnpm exec vitest run`、`pnpm exec hono diff` を実行する
+```
+
+公式ドキュメント自体も `https://hono.dev/llms.txt` や `Accept: text/markdown` ヘッダーによる Markdown 配信に対応しており、最新の仕様を軽量に参照できます。
+
+次章では Hono v4 からの移行を検討している人に向けて、v5 で何が変わったのかを Before / After 形式で網羅的に整理します。

@@ -1,109 +1,71 @@
 ---
-title: "Hono RPCとtestClient()による型共有"
+title: "Hono RPCと型安全なクライアント連携"
 ---
 
-フロントエンドから API を呼び出すとき、パス名のタイプミスやレスポンスのフィールド変更に実行時まで気づけないのはよくある悩みです。Hono の **Hono RPC（`hono/client`）** を使うと、コード生成ステップなしでサーバー側のルート型をクライアントへそのまま共有できます。
+バックエンドとフロントエンドを両方 TypeScript で書くなら、API のパス・リクエスト形式・レスポンス型を二度書きしたくありません。Hono RPC（`hono/client`）を使うと、コード生成ステップなしでサーバーの型定義をそのままクライアントへ共有できます。
 
-同じ仕組みをテストへ応用したのが **`testClient()`（`hono/testing`）** です。型がどのようにサーバーからクライアントへ伝わるかを整理し、実践的な呼び出し方と注意点を押さえます。
+## 型共有の仕組み
 
-## サーバーの型がクライアントへ伝わる仕組み
-
-Hono RPC が機能するためには、これまでの章で積み上げてきた3つの要素が噛み合っている必要があります。
+サーバー側がメソッドチェーンで組み立てた `AppType` をエクスポートし、クライアント側が `hc<AppType>()` へ渡すだけで、エンドポイントのパス・クエリ・JSON ボディ・戻り値の型が自動補完されます。
 
 ```mermaid
 flowchart LR
-  Schema["1. Zod スキーマ<br/>(zValidator / validate)"] --> Route
-  Handler["2. c.json(body, status)<br/>(戻り値の型とステータス)"] --> Route
-  Route["3. メソッドチェーン + .route()<br/>export type AppType = typeof app"] -->|"import type のみ"| HC["hc(baseUrl) with AppType<br/>クライアントで補完・型チェック"]
-  Route --> TC["testClient(app)<br/>テストで型付き呼び出し"]
+  S["Server (Hono)<br/>export type AppType = typeof app"] -- "型だけを参照<br/>(実行時バンドルに含まれない)" --> C["Client hc(AppType)<br/>パス・引数・戻り値を自動補完"]
+  C -- "通常の fetch 通信" --> S
 ```
 
-どれか1つでも欠ける（たとえば `c.req.json()` を手動で読む、メソッドチェーンを切る）と、クライアント側の型推論が弱くなります。第7章・第10章で型推論を大切にしてきたのは、すべてここで活かすためです。なお、Hono RPC はコンパイル時の支援であり、外部クライアントからの不正入力を防ぐ実行時バリデーションは引き続きサーバー側に必須です。
+実行時にクライアントへ含まれるのは軽量な `hc` 関数だけで、サーバーの実装コードや Zod スキーマ本体はバンドルされません。
 
-## hc()による型安全なクライアント作成
+## サーバーとクライアントの最小構成
 
-クライアント側では必ず `import type` で `AppType` だけを取り込みます。値を import するとサーバー専用のコードや依存パッケージがフロントエンドのバンドルに混ざってしまいます。
+まずサーバー側でルートをメソッドチェーンでつなぎ、`AppType` を公開します。
 
-```ts:client/api.ts
-import { hc, type InferRequestType, type InferResponseType } from 'hono/client';
-import type { AppType } from '../src/app';
+```ts
+// server.ts
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { validate } from './validate';
 
-export const createApiClient = (baseUrl: string, token?: string) => {
-  return hc<AppType>(baseUrl, {
-    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+const createSchema = z.object({ title: z.string().min(1) });
+
+const app = new Hono()
+  .get('/memos', (c) => c.json({ items: [{ id: '1', title: 'Hello' }] }))
+  .post('/memos', validate('json', createSchema), (c) => {
+    return c.json({ id: '2', title: c.req.valid('json').title }, 201);
   });
-};
 
-// 関数やコンポーネントで使う入出力型もそのまま抜き出せる
-type Client = ReturnType<typeof createApiClient>;
-export type CreateTaskReq = InferRequestType<Client['tasks']['$post']>;
-export type TaskListRes = InferResponseType<Client['tasks']['$get'], 200>;
+export type AppType = typeof app;
+export default app;
 ```
 
-呼び出し側では URL パスやリクエストボディ、クエリ、レスポンスすべてに補完が効きます。
+次にクライアント側で `hc<AppType>()` を生成します。パス名やフィールド名を打ち間違えるとコンパイル時にすぐエラーになります。
 
-```ts:client/usage.ts
-import { createApiClient } from './api';
+```ts
+// client.ts
+import { hc, type InferRequestType, type InferResponseType } from 'hono/client';
+import type { AppType } from './server';
 
-const client = createApiClient('http://localhost:8787', accessToken);
+const client = hc<AppType>('http://localhost:8787');
 
-// 一覧取得（query のキーと型が推論される）
-const listRes = await client.tasks.$get({
-  query: { completed: 'false', limit: '20', offset: '0' },
-});
-
-if (listRes.ok) {
-  const data = await listRes.json();
-  // data.tasks と data.meta に完全な型が付く
-  console.log(data.tasks.length, data.meta.hasMore);
+const res = await client.memos.$post({ json: { title: 'Hono RPC' } });
+if (res.ok) {
+  const created = await res.json(); // { id: string; title: string }
+  console.log(created.id, created.title);
 }
 
-// 作成（json のスキーマ違反はコンパイルエラーになる）
-const createRes = await client.tasks.$post({
-  json: { title: 'RPCから作成' },
-});
-
-// 詳細取得・部分更新（動的セグメントは [':id'] でアクセス）
-const detailRes = await client.tasks[':id'].$get({
-  param: { id: 'task-1' },
-});
+// フォームやフック用に型だけ抜き出すこともできる
+type CreateInput = InferRequestType<typeof client.memos.$post>['json'];
+type CreateResult = InferResponseType<typeof client.memos.$post, 201>;
 ```
 
-## ステータスコードによるレスポンス型の絞り込み
+`hc` の第2引数には共通ヘッダー（`Authorization` など）やカスタム `fetch` 関数を渡せます。テスト時に `hc<AppType>('http://localhost', { fetch: app.request.bind(app) })` と書けば、サーバーを起動せずにクライアント経由の結合テストも動かせます。
 
-ハンドラーが成功（`200`）と失敗（`404`）の両方を `c.json(..., status)` で明示して返している場合、`res.status === 200` で分岐すると TypeScript が対応するボディ型へ絞り込んでくれます。
+## 運用でつまずかないためのポイント
 
-ただし `throw new AppError(...)` のように `app.onError()` 経由で返されるエラーレスポンスは Handler の戻り値型には表れません。そのためクライアント側では `!res.ok` の分岐で共通エラー型 `ErrorResponseBody` として読み取るラッパーを1枚用意しておくと堅牢です。
+Hono RPC をチーム開発で快適に使い続けるには、次の3点を意識します。
 
-## testClient()による型安全なテスト
+- ルート定義は必ずメソッドチェーンで連結し、ステータスコードごとに異なるレスポンス型を返す場合は `c.json(..., 200)` / `c.json(..., 404)` のようにリテラルでステータスを明示します。
+- ルート数が増えて型チェックが重くなったら、機能ごとのサブルート単位で型を分割するか、サーバーパッケージで `tsc --declaration` により `.d.ts` を事前出力すると IDE の補完速度が保てます。
+- TypeScript 以外のクライアント（Swift・Kotlin・他社システムなど）へ公開する API では、Hono RPC ではなく次章の OpenAPI を選びます。
 
-第9章で使った `app.request()` は自由度が高く異常系テスト（不正な JSON やヘッダー欠落）に強い一方、パスやボディは文字列ベースです。`testClient()` を使うと、Hono RPC と同じ型付きインターフェースのままメモリ上でテストを実行できます。
-
-```ts:test/tasks-rpc.test.ts
-import { testClient } from 'hono/testing';
-import { describe, expect, test } from 'vitest';
-import { createApp } from '../src/app';
-
-describe('Tasks RPC testClient', () => {
-  test('型付きクライアントでタスクを作成・取得できる', async () => {
-    const app = createApp();
-    const client = testClient(app);
-
-    const createRes = await client.tasks.$post({
-      json: { title: 'testClientで作成' },
-    });
-    expect(createRes.status).toBe(201);
-
-    const created = await createRes.json();
-    expect(created.task.title).toBe('testClientで作成');
-  });
-});
-```
-
-実務では `testClient(app)` を正常系や仕様変更の確認（API の形を変えたときにテストのコンパイル失敗で即座に気づける）に使い、意図的に壊れた JSON・不正な `Content-Type`・未定義ルートなどの異常系テストに `app.request()` を使い分けます。
-
-## 大規模プロジェクトでの型パフォーマンス対策
-
-エンドポイントが数十〜百を超えるモノレポでは、`typeof app` の型推論が重くなり IDE の補完が遅くなることがあります。巨大な単一 `AppType` を避けて `hc<typeof tasksRoute>('/tasks')` のように機能単位でクライアントを分ける方法と、モノレポ内で TypeScript Project References（`composite: true`）を有効にして事前に出力した型宣言（`.d.ts`）を参照する方法が有効です。
-
-次章では TypeScript 以外のクライアントや外部パートナーへ API 仕様を共有するための OpenAPI と互換性設計を学びます。
+次章では外部公開や多言語クライアント連携に欠かせない OpenAPI 仕様書の自動生成と、後方互換性の守り方を学びます。

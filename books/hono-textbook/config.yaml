@@ -1,5 +1,5 @@
 title: "Honoの教科書"
-summary: "Hono v5対応。Web標準APIとHono CLIから始め、Zodバリデーション、エラー設計、テスト、Cloudflare D1、JWT認証・認可、Hono RPC、OpenAPI、マルチランタイム、Hono JSXとSignalsまでを、タスク管理APIを作りながら体系的に学ぶ。"
+summary: "Hono v5対応。各章10〜25行の最小コードと図解で、Web標準API、Hono CLI、Routing、Zodバリデーション、エラー設計、テスト、Cloudflare D1、JWT認証・認可、Hono RPC、OpenAPI、マルチランタイム、Hono JSXとSignalsまでを体系的に学ぶ。"
 topics: ["hono", "typescript", "cloudflare", "api", "backend"]
 published: true
 price: 0

@@ -1,81 +1,56 @@
 ---
-title: "一貫したAPIエラー設計"
+title: "エラーハンドリング設計"
 ---
 
-存在しないタスクへのアクセス、入力値の不備、認証エラー、データベース障害など、API にとって失敗は日常的に起きます。ルートごとに `{ message: '...' }` や `{ error: '...' }` やプレーンテキストと形がばらつくと、クライアント側はエラー処理をまともに書けません。
+API の使いやすさは正常系よりも異常系の一貫性で決まります。404・入力エラー・認証失敗・予期しない障害のすべてを同じ構造で返せるように、`app.onError()` と `app.notFound()` を中心としたエラー設計を整えます。
 
-本書全体で使い続ける単一のエラーレスポンス形式を決め、`AppError`、`HTTPException`、`app.notFound()`、`app.onError()` を組み合わせてエラー処理を集約します。
+## 統一エラーフォーマット
 
-## 想定内エラーと想定外エラー
-
-エラー設計の出発点は仕様として起こり得るエラー（4xx）と、サーバー側のバグや障害（5xx）を分けることです。
-
-| 分類 | 代表的なステータス | 例 | クライアントへの見せ方 |
-|---|---|---|---|
-| 想定内（4xx） | `400` / `401` / `403` / `404` / `409` / `422` | 入力不正、未認証、権限不足、リソース不在、メール重複 | 原因を特定できる `code` と短い `message` を返す |
-| 想定外（5xx） | `500` / `503` | バグ、DB 障害、外部通信失敗、未処理例外 | 詳細はサーバーログのみへ出し、クライアントには一般的な 500 を返す |
-
-本番レスポンスにスタックトレースや SQL 文を含めてはいけません。内部構造やファイルパスが露出し、攻撃の手がかりになります。
-
-## 統一エラーレスポンスの形式
-
-本書ではすべてのエラーレスポンスを次の JSON 構造に統一します（第7章で作ったバリデーションエラーも同じ形です）。
+本書ではすべての失敗レスポンスを次の JSON 構造で統一します。
 
 ```json
 {
   "error": {
-    "code": "TASK_NOT_FOUND",
-    "message": "Task not found",
+    "code": "MEMO_NOT_FOUND",
+    "message": "指定されたメモが見つかりません",
     "details": []
   }
 }
 ```
 
-`error.code` はクライアントのプログラムが分岐に使う安定した識別子、`error.message` は人間が読む説明文（文言は後から改善しても `code` が変わらなければ互換性を保てます）、`error.details` は入力エラーのフィールド一覧など必要なときだけ付ける詳細情報です。
+機械が分岐に使う安定した識別子 `code`、人や画面表示に使う `message`、複数項目の検証エラーなど補足が必要なときだけ付ける `details` の3要素です。
 
-## AppErrorと共通ヘルパー
+## 例外が集約される流れ
 
-エラー型とレスポンス生成関数を `src/errors.ts` へ切り出します。
+Hono では Handler や Middleware の中で例外が投げられると、最も近い `app.onError()` へ集約されます。どのルートにも一致しなかったリクエストは `app.notFound()` が受け取ります。
 
-```ts:src/errors.ts
+```mermaid
+flowchart TD
+  Req["HTTP Request"] --> Route{"ルート一致?"}
+  Route -- "なし" --> NF["app.notFound()<br/>404 NOT_FOUND"]
+  Route -- "あり" --> H["Middleware / Handler"]
+  H -- "正常終了" --> OK["2xx Response"]
+  H -- "throw" --> OE["app.onError(err, c)"]
+  OE --> C1{"AppError?"}
+  C1 -- "Yes" --> R1["指定 status + code"]
+  C1 -- "No" --> C2{"HTTPException?"}
+  C2 -- "Yes" --> R2["err.status + HTTP_ERROR"]
+  C2 -- "No" --> R3["ログ出力 + 500 INTERNAL_ERROR"]
+```
+
+## AppError・HTTPException・app.onErrorの実装
+
+業務上のエラー（リソース未存在や重複など）を表す小さなクラス `AppError` を用意し、`app.onError()` で3種類の例外を振り分けます。
+
+```ts
+import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
-
-export type ErrorCode =
-  | 'VALIDATION_ERROR'
-  | 'ROUTE_NOT_FOUND'
-  | 'TASK_NOT_FOUND'
-  | 'USER_ALREADY_EXISTS'
-  | 'UNAUTHORIZED'
-  | 'FORBIDDEN'
-  | 'HTTP_ERROR'
-  | 'INTERNAL_SERVER_ERROR';
-
-export type ErrorResponseBody = {
-  error: {
-    code: ErrorCode;
-    message: string;
-    details?: unknown;
-  };
-};
-
-export const createErrorResponse = (
-  code: ErrorCode,
-  message: string,
-  details?: unknown,
-): ErrorResponseBody => {
-  return {
-    error: {
-      code,
-      message,
-      ...(details === undefined ? {} : { details }),
-    },
-  };
-};
 
 export class AppError extends Error {
   constructor(
     public readonly status: ContentfulStatusCode,
-    public readonly code: ErrorCode,
+    public readonly code: string,
     message: string,
     public readonly details?: unknown,
   ) {
@@ -85,103 +60,47 @@ export class AppError extends Error {
 }
 ```
 
-`ContentfulStatusCode` をステータス型に使うと、`c.json(..., err.status)` へそのまま渡しても TypeScript の型エラーが出ません。
+続いて `app.onError()` と `app.notFound()` をアプリに登録します。
 
-## app.onError()とapp.notFound()による集約
+```ts
+const app = new Hono();
 
-Handler や Service の中で想定内エラーが起きたら `throw new AppError(...)` と投げ、すべてのエラー変換を `app.onError()` に集約します。未定義ルートへのアクセスは `app.notFound()` で受け止めます。
-
-```mermaid
-flowchart TD
-  Req["Handler / Middleware / Service"] --> A["throw new AppError(...)"]
-  Req --> B["throw new HTTPException(...)<br/>(jwt() や bodyLimit() 等)"]
-  Req --> C["予期しない例外 / 非Error値のthrow<br/>(v5では Error にラップされ err.cause へ)"]
-  A --> OnError["app.onError(err, c)"]
-  B --> OnError
-  C --> OnError
-  OnError --> JSON["統一 JSON レスポンス<br/>{ error: { code, message, details? } }"]
-```
-
-```ts:src/error-handlers.ts
-import type { ErrorHandler, NotFoundHandler } from 'hono';
-import { HTTPException } from 'hono/http-exception';
-import { AppError, createErrorResponse } from './errors';
-
-export const notFoundHandler: NotFoundHandler = (c) => {
+app.notFound((c) => {
   return c.json(
-    createErrorResponse('ROUTE_NOT_FOUND', 'Route not found'),
+    { error: { code: 'NOT_FOUND', message: '指定されたリソースが見つかりません' } },
     404,
   );
-};
+});
 
-export const errorHandler: ErrorHandler = (err, c) => {
+app.onError((err, c) => {
   if (err instanceof AppError) {
     return c.json(
-      createErrorResponse(err.code, err.message, err.details),
+      { error: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) } },
       err.status,
     );
   }
-
   if (err instanceof HTTPException) {
-    const code =
-      err.status === 401
-        ? 'UNAUTHORIZED'
-        : err.status === 403
-          ? 'FORBIDDEN'
-          : 'HTTP_ERROR';
-    return c.json(createErrorResponse(code, err.message), err.status);
+    return c.json(
+      { error: { code: 'HTTP_ERROR', message: err.message } },
+      err.status,
+    );
   }
-
-  console.error('Unhandled error:', {
-    name: err.name,
-    message: err.message,
-    cause: err.cause,
-    stack: err.stack,
-  });
-
+  console.error('Unhandled error:', err);
   return c.json(
-    createErrorResponse('INTERNAL_SERVER_ERROR', 'Internal Server Error'),
+    { error: { code: 'INTERNAL_ERROR', message: 'サーバー内部でエラーが発生しました' } },
     500,
   );
-};
-```
-
-Hono 組み込みの `jwt()` や `bodyLimit()`、そして `c.req.json()` の JSON パース失敗などは `HTTPException` をスローします。`err instanceof HTTPException` を処理しておくことで、組み込み Middleware が起こすエラーも同じ JSON 形式に揃えられます。
-
-:::message
-Hono v5 では、Handler や Middleware から文字列やプレーンオブジェクトなど `Error` 以外の値が `throw` された場合も、**自動的に `Error` にラップされて `app.onError()` へ渡されます**（v4 では `app.fetch()` の外へ素抜けしていました）。元の値は `err.cause` から参照できます。
-:::
-
-## アプリケーションへの登録
-
-`src/index.ts` に `notFoundHandler` と `errorHandler` を登録すると、各 Handler は成功パスと `throw new AppError(...)` だけを書けばよくなります。
-
-```ts:src/index.ts
-import { Hono } from 'hono';
-import { AppError } from './errors';
-import { errorHandler, notFoundHandler } from './error-handlers';
-
-export const app = new Hono();
-
-app.notFound(notFoundHandler);
-app.onError(errorHandler);
-
-app.get('/tasks/:id', (c) => {
-  const id = c.req.param('id');
-  const task = tasks.find((item) => item.id === id);
-
-  if (!task) {
-    throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found');
-  }
-
-  return c.json({ task });
 });
 ```
 
-存在しないタスク（`TASK_NOT_FOUND`）と存在しない URL（`ROUTE_NOT_FOUND`）は同じ `404` でも原因がまったく異なります。エラーコードを分けておくと、クライアントやログ調査で瞬時に切り分けられます。
+Handler 側では `throw new AppError(404, 'MEMO_NOT_FOUND', 'メモが見つかりません')` と投げるだけで、ステータスコードも JSON 形式も自動で揃います。Hono 標準の `hono/jwt` や `hono/body-limit` が投げる `HTTPException` も `app.onError()` で同じ JSON 形式へ変換されます。
 
-## 避けたいエラー処理
+## 500エラーで内部情報を漏らさない
 
-空の `catch` で `return c.json({ ok: false })` のように 200 OK として失敗を握りつぶすと、監視にもクライアントのエラー処理にも引っかかりません。また、`app.onError()` が受け止められる例外まで各 Handler に個別の `try / catch` を書くとコードが冗長になり、エラー形式が崩れやすくなります。
+予期しない例外（データベース接続断や `TypeError` など）が起きたとき、`err.message` やスタックトレースをそのままレスポンスへ返してはいけません。テーブル名やライブラリ構成が外部へ漏れる原因になります。サーバーのログには `err` の詳細（第6章の `requestId` があれば一緒に）を記録し、クライアントには汎用メッセージだけを返します。
 
-次章から第3部に入ります。ここまで学んだ Routing、Zod 検証、統一エラー設計を組み合わせてインメモリ版のタスク CRUD API を完成させ、`app.request()` による自動テストで安全網を張ります。
+### Hono v5の非Errorスローの扱い
+
+JavaScript では文字列や数値など `Error` 以外の値も `throw` できます。Hono v5 では `Error` 以外が投げられた場合でも、Hono が `Error` インスタンスへラップし、元の値を `err.cause` に格納したうえで `app.onError()` へ渡すようになりました。予期しないスローでも確実に `app.onError()` で捕捉し、`err.cause` から原因を追跡できます。
+
+これでリクエスト・Middleware・Zod 検証・エラー設計という基本部品が揃いました。次章から第3部に入り、最小の CRUD API を通じて `app.request()` による高速なテスト手法を学びます。

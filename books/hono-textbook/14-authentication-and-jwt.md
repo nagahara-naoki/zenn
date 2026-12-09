@@ -1,232 +1,92 @@
 ---
-title: "ユーザー認証とJWTの発行・検証"
+title: "認証とJWTの実装"
 ---
 
-ここまでのタスク管理 API は誰でもすべてのタスクを作成・閲覧・削除できる状態です。実務の API にするには、まず「このリクエストは誰から来たのか」を確認する認証（Authentication）が必要になります。
+API が「このリクエストは誰から送られたか」を判定する仕組みが **認証（Authentication）** です。ここでは Hono 標準の `hono/jwt` を使い、トークンの発行から検証 Middleware の組み込みまでを最小構成で実装します。
 
-`users` テーブルの追加、Web Crypto API による安全なパスワードハッシュ化、そして Hono 組み込みの `hono/jwt` を使ったトークン発行と認証ミドルウェアを実装します。
+## JWT認証の全体フロー
 
-## 認証の全体フロー
-
-本書のタスク管理 API ではログイン時に署名済み JWT（JSON Web Token）を発行し、以降のリクエストでは `Authorization: Bearer <token>` ヘッダーで本人確認を行います。
+ステートレスな API ではログイン成功時にサーバーが署名付き JWT（JSON Web Token）を発行し、クライアントは以降のリクエストの `Authorization: Bearer <token>` ヘッダーへ添付します。
 
 ```mermaid
 sequenceDiagram
-  participant C as Client
-  participant API as Hono API
-  participant MW as jwt() + currentUser MW
-  participant DB as Cloudflare D1
+  participant Client
+  participant Auth as POST /auth/token
+  participant MW as jwt Middleware
+  participant API as 保護された Handler
 
-  C->>API: POST /auth/login (email, password)
-  API->>DB: email でユーザーを検索
-  API->>API: Web Crypto PBKDF2 でパスワード照合
-  API-->>C: 200 OK { accessToken, tokenType, expiresIn }
-
-  C->>MW: GET /me (Authorization: Bearer <token>)
-  MW->>MW: jwt({ secret, alg: 'HS256', verification }) 検証
-  MW->>DB: payload.sub からユーザー取得
-  MW->>API: c.set('currentUser', user) して next()
-  API-->>C: 200 OK { user }
+  Client->>Auth: ID / パスワードを送信
+  Auth-->>Client: 署名済み JWT を返却
+  Client->>MW: GET /memos (Authorization: Bearer ...)
+  MW->>MW: 署名・alg・exp・iss/aud を検証
+  alt 検証 OK
+    MW->>API: c.get('jwtPayload') を渡して続行
+    API-->>Client: 200 OK
+  else 検証 NG
+    MW-->>Client: 401 Unauthorized
+  end
 ```
 
-## usersテーブルとパスワードハッシュ化
+## トークンの発行（sign）
 
-パスワードは平文で保存せず、復元できないハッシュ値として保存します。Cloudflare Workers では Node.js 固有のネイティブ拡張（`bcrypt` など）を避け、Web 標準の **`crypto.subtle`（PBKDF2）** を使うとマルチランタイムでそのまま動きます。
+JWT の発行には `hono/jwt` の `sign()` を使います。ペイロードには主体（`sub`）、発行者（`iss`）、対象（`aud`）、有効期限（`exp`）を入れ、秘密鍵（`JWT_SECRET`）はコードへ直書きせず環境変数や Workers の Secret から読み込みます。
 
-まず `users` テーブルのマイグレーションを作成します。
-
-```sql:migrations/0002_create_users.sql
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY,
-  email TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
-  created_at TEXT NOT NULL
-);
-```
-
-ランダムなソルト（Salt）と PBKDF2 を使ったハッシュ生成・照合ユーティリティを `src/lib/password.ts` に実装します。
-
-```ts:src/lib/password.ts
-const ITERATIONS = 100_000;
-const KEY_LENGTH = 32;
-
-const toHex = (bytes: Uint8Array) =>
-  Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-
-const fromHex = (hex: string) =>
-  new Uint8Array(hex.match(/.{2}/g)?.map((b) => parseInt(b, 16)) ?? []);
-
-const deriveKey = async (password: string, salt: Uint8Array) => {
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
-    false,
-    ['deriveBits'],
-  );
-  const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt, iterations: ITERATIONS, hash: 'SHA-256' },
-    keyMaterial,
-    KEY_LENGTH * 8,
-  );
-  return new Uint8Array(bits);
-};
-
-export const hashPassword = async (password: string): Promise<string> => {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const derived = await deriveKey(password, salt);
-  return `${toHex(salt)}:${toHex(derived)}`;
-};
-
-export const verifyPassword = async (
-  password: string,
-  stored: string,
-): Promise<boolean> => {
-  const [saltHex, hashHex] = stored.split(':');
-  if (!saltHex || !hashHex) return false;
-
-  const derived = await deriveKey(password, fromHex(saltHex));
-  const expected = fromHex(hashHex);
-  if (derived.length !== expected.length) return false;
-
-  // 定数時間比較でタイミング攻撃を防ぐ
-  let diff = 0;
-  for (let i = 0; i < derived.length; i++) {
-    diff |= derived[i]! ^ expected[i]!;
-  }
-  return diff === 0;
-};
-```
-
-## 登録・ログインAPIとJWTの発行
-
-ユーザー登録（`POST /auth/register`）とログイン（`POST /auth/login`）の入力スキーマを定義します。
-
-```ts:src/schemas/auth.ts
-import { z } from 'zod';
-
-export const registerSchema = z.object({
-  email: z.email().trim().toLowerCase(),
-  password: z.string().min(8, 'Password must be at least 8 characters').max(128),
-});
-
-export const loginSchema = z.object({
-  email: z.email().trim().toLowerCase(),
-  password: z.string().min(1),
-});
-```
-
-`hono/jwt` の `sign()` を使ってアクセストークンを発行します。JWT のペイロードは Base64URL エンコードされているだけで暗号化されていないため、パスワードや機密情報は入れず、最小限のクレーム（`sub`、`role`、`iss`、`aud`、`iat`、`exp`）だけを載せます。
-
-```ts:src/routes/auth.ts
+```ts
 import { Hono } from 'hono';
 import { sign } from 'hono/jwt';
-import { AppError } from '../errors';
-import { validate } from '../lib/validator';
-import { createD1UserRepository } from '../repositories/d1-user-repository';
-import { loginSchema, registerSchema } from '../schemas/auth';
-import { createAuthService } from '../services/auth-service';
-import type { AppEnv } from '../types/env';
 
-const ACCESS_TOKEN_TTL_SECONDS = 60 * 15; // 15分
+type AuthEnv = { Bindings: { JWT_SECRET: string } };
+const app = new Hono<AuthEnv>();
 
-export const authRoute = new Hono<AppEnv>()
-  .post('/register', validate('json', registerSchema), async (c) => {
-    const input = c.req.valid('json');
-    const authService = createAuthService(createD1UserRepository(c.env.DB));
-    const user = await authService.register(input);
-    return c.json({ user }, 201);
-  })
-  .post('/login', validate('json', loginSchema), async (c) => {
-    const input = c.req.valid('json');
-    const authService = createAuthService(createD1UserRepository(c.env.DB));
-    const user = await authService.verifyLogin(input);
+app.post('/auth/token', async (c) => {
+  // 実務では DB のハッシュ済みパスワード（PBKDF2 / Argon2）や外部 IdP で本人確認を行う
+  const now = Math.floor(Date.now() / 1000);
+  const token = await sign(
+    { sub: 'user-1', role: 'member', iss: 'memo-api', aud: 'memo-client', iat: now, exp: now + 900 },
+    c.env.JWT_SECRET,
+    'HS256',
+  );
 
-    if (!user) {
-      // メール存在有無を推測させないため、理由は常に1種類にする
-      throw new AppError(401, 'UNAUTHORIZED', 'Invalid email or password');
-    }
-
-    const now = Math.floor(Date.now() / 1000);
-    const accessToken = await sign(
-      {
-        sub: user.id,
-        role: user.role,
-        iss: 'hono-task-api',
-        aud: 'hono-task-client',
-        iat: now,
-        exp: now + ACCESS_TOKEN_TTL_SECONDS,
-      },
-      c.env.JWT_SECRET,
-      'HS256',
-    );
-
-    return c.json({
-      accessToken,
-      tokenType: 'Bearer',
-      expiresIn: ACCESS_TOKEN_TTL_SECONDS,
-    });
-  });
+  return c.json({ accessToken: token, expiresIn: 900 });
+});
 ```
 
-署名に使う `JWT_SECRET` は `wrangler.jsonc` へ直書きせず、ローカル開発では `.dev.vars`（Git 管理外）、本番では `pnpm wrangler secret put JWT_SECRET` で設定します。
+有効期限（`exp`）は 15 分（900 秒）程度と短く設定します。JWT のペイロードは Base64URL エンコードされているだけで暗号化されていないため、パスワードや個人情報は絶対に含めないでください。
 
-```text:.dev.vars
-JWT_SECRET=replace-with-at-least-32-chars-random-secret
-```
+:::message
+パスワードを自前で保存する場合は平文で保存せず、Web Crypto API の `PBKDF2` や `Argon2` などでソルト付きハッシュ化して検証します。実務では Passkey や OIDC（Auth0・Clerk・Cloudflare Access など）へ認証を委譲する選択肢も有力です。
+:::
 
-## JWT検証とcurrentUser注入のMiddleware
+## 検証Middlewareの適用（algとverificationの明示）
 
-保護されたエンドポイント（`/me` や `/tasks/*`）の前段に、署名・クレーム検証を行う Middleware を置きます。Hono の `jwt()` Middleware ではアルゴリズム混同攻撃を防ぐために **`alg` の明示が必須** です。
+保護したいルートには `hono/jwt` の `jwt()` Middleware を適用します。`alg` を必ず明示指定することでアルゴリズム差し替え攻撃を防ぎ、`verification` オプションで `iss` や `aud` の一致もあわせて検証します。
 
-```ts:src/middleware/auth.ts
-import { createMiddleware } from 'hono/factory';
+```ts
 import { jwt } from 'hono/jwt';
-import { AppError } from '../errors';
-import { createD1UserRepository } from '../repositories/d1-user-repository';
-import type { AppEnv } from '../types/env';
+import { createMiddleware } from 'hono/factory';
 
-export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
-  const verifyJwt = jwt({
+export type JwtUser = { sub: string; role: 'admin' | 'member' };
+type ProtectedEnv = {
+  Bindings: { JWT_SECRET: string };
+  Variables: { user: JwtUser };
+};
+
+export const requireAuth = createMiddleware<ProtectedEnv>(async (c, next) => {
+  const verify = jwt({
     secret: c.env.JWT_SECRET,
     alg: 'HS256',
-    verification: {
-      iss: 'hono-task-api',
-      aud: 'hono-task-client',
-    },
+    verification: { iss: 'memo-api', aud: 'memo-client' },
   });
-
-  await verifyJwt(c, async () => {
-    const payload = c.get('jwtPayload') as { sub?: unknown };
-    if (typeof payload?.sub !== 'string') {
-      throw new AppError(401, 'UNAUTHORIZED', 'Invalid token payload');
-    }
-
-    const userRepo = createD1UserRepository(c.env.DB);
-    const user = await userRepo.findById(payload.sub);
-    if (!user) {
-      throw new AppError(401, 'UNAUTHORIZED', 'User not found');
-    }
-
-    c.set('currentUser', user);
+  await verify(c, async () => {
+    const payload = c.get('jwtPayload') as JwtUser;
+    c.set('user', { sub: payload.sub, role: payload.role });
     await next();
   });
 });
 ```
 
-後続の Handler では `c.var.currentUser` を型安全に取り出すだけで済みます。たとえば `GET /me` は数行で書けます。
+このように `requireAuth` で `c.set('user', ...)` まで済ませておくと、後続の Handler は `c.var.user.sub` だけで認証済みユーザー ID を型安全に参照できます。検証に失敗すると `jwt()` は `HTTPException(401)` を投げるため、第8章の `app.onError()` で統一フォーマットの 401 レスポンスになります。
 
-```ts:src/routes/me.ts
-import { Hono } from 'hono';
-import { requireAuth } from '../middleware/auth';
-import type { AppEnv } from '../types/env';
+ローカル開発時は `.dev.vars` に `JWT_SECRET=...` を書き（`.gitignore` へ追加）、本番デプロイ時は `pnpm exec wrangler secret put JWT_SECRET` で安全に登録します。
 
-export const meRoute = new Hono<AppEnv>().get('/', requireAuth, (c) => {
-  return c.json({ user: c.var.currentUser });
-});
-```
-
-認証が失敗したときに `jwt()` が投げる `HTTPException(401)` も、`requireAuth` が投げる `AppError(401, 'UNAUTHORIZED', ...)` も、第8章の `errorHandler` がすべて統一 JSON 形式で返します。
-
-次章では認証済みユーザーごとにタスクを分離し、誰が何を操作してよいかを制御する認可と API セキュリティを実装します。
+次章では認証済みのユーザーが「その操作をしてよいか」を判定する認可（Authorization）と、CORS・セキュリティヘッダーなどの基本防御を学びます。

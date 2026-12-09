@@ -2,15 +2,13 @@
 title: "Hono JSXによるサーバーサイドHTML描画"
 ---
 
-Hono は JSON API 専用ではありません。追加ライブラリなしで JSX 記法を使ってサーバーサイドで HTML を高速に描画できる **`hono/jsx`** を標準搭載しています。管理画面、確認用 UI、HTML メール、ドキュメントページなどを TypeScript の型安全性を保ったまま組み立てられます。
+Hono は JSON API だけでなく、React を導入しなくても JSX 記法でサーバーサイド HTML（SSR）を描画できます。型安全なコンポーネント設計、共通レイアウトの適用、`Suspense` によるストリーミング描画までを最小コードで確認します。
 
-`hono/jsx` のセットアップから、共通レイアウト（`jsxRenderer`）、非同期コンポーネントと `Suspense` ストリーミング描画、そしてセキュリティ上の注意点までを整理します。
+## tsconfig設定と最小コンポーネント
 
-## tsconfig.jsonの設定
+Hono JSX を使うには、`tsconfig.json` に次の2行を加えます。追加パッケージは不要です。
 
-`hono/jsx` を使うには `tsconfig.json` に次の2行を追加し、JSX を書くファイルの拡張子を `.tsx` にします。
-
-```json:tsconfig.json
+```json
 {
   "compilerOptions": {
     "jsx": "react-jsx",
@@ -19,129 +17,87 @@ Hono は JSON API 専用ではありません。追加ライブラリなしで J
 }
 ```
 
-これで React をインストールしなくても、`.tsx` ファイル内の JSX が Hono 独自の軽量 JSX ランタイムへコンパイルされます。
+拡張子を `.tsx` にすれば、コンポーネントをそのまま `c.html()` に渡して HTML を返せます。
 
-## 関数コンポーネントとjsxRenderer()
-
-すべてのページに `<html>` や `<head>` を繰り返し書く代わりに、`hono/jsx-renderer` ミドルウェアで共通レイアウトを定義できます。さらに Hono JSX はメタデータの自動巻き上げ（Metadata Hoisting）に対応しているため、子コンポーネントの中に書いた `<title>` や `<meta>` が自動的に `<head>` 内へ移動します。
-
-```tsx:src/routes/ui.tsx
+```tsx
 import { Hono } from 'hono';
-import type { FC, PropsWithChildren } from 'hono/jsx';
-import { jsxRenderer } from 'hono/jsx-renderer';
-import type { Task } from '../types/task';
+import type { FC } from 'hono/jsx';
 
-const TaskBadge: FC<{ completed: boolean }> = ({ completed }) => (
-  <span>{completed ? '完了' : '未完了'}</span>
-);
-
-const TaskListPage: FC<PropsWithChildren<{ tasks: Task[] }>> = ({
-  tasks,
-  children,
-}) => (
+const MemoList: FC<{ items: string[] }> = ({ items }) => (
   <main>
-    {/* この <title> は自動的に <head> 内へ巻き上げられる */}
-    <title>タスク一覧 | Hono Task App</title>
-    <h1>タスク一覧（{tasks.length}件）</h1>
-    {children}
+    <h1>メモ一覧</h1>
     <ul>
-      {tasks.map((task) => (
-        <li key={task.id}>
-          {task.title} <TaskBadge completed={task.completed} />
-        </li>
+      {items.map((title) => (
+        <li>{title}</li>
       ))}
     </ul>
   </main>
 );
 
-export const uiRoute = new Hono();
+const app = new Hono();
 
-uiRoute.use(
+app.get('/memos', (c) => {
+  return c.html(<MemoList items={['Hono v5 を試す', 'JSX で SSR する']} />);
+});
+```
+
+JSX に埋め込んだ文字列は自動で HTML エスケープされるため、基本的な XSS を防げます。信頼できないユーザー入力を `dangerouslySetInnerHTML` に渡してはいけません。
+
+## jsxRendererによる共通レイアウト
+
+全ページで `<head>` やナビゲーションを毎回書く代わりに、`hono/jsx-renderer` を Middleware として登録し、`c.render()` で中身だけを描画します。
+
+```tsx
+import { jsxRenderer } from 'hono/jsx-renderer';
+
+app.use(
   '*',
-  jsxRenderer(({ children }) => (
+  jsxRenderer(({ children, title }) => (
     <html lang="ja">
       <head>
         <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>{title ?? 'Memo App'}</title>
       </head>
       <body>{children}</body>
     </html>
   )),
 );
 
-uiRoute.get('/tasks', async (c) => {
-  const tasks = await fetchInitialTasks();
-  return c.render(<TaskListPage tasks={tasks} />);
-});
+app.get('/', (c) => c.render(<h1>トップページ</h1>, { title: 'ホーム' }));
 ```
 
-`jsxRenderer` を通すと、`c.render(...)` を呼ぶだけで共通の HTML 骨格に包まれた `Content-Type: text/html` レスポンスが返ります。
+## 非同期コンポーネントとSuspenseストリーミング
 
-## Async ComponentとSuspenseストリーミング描画
-
-`hono/jsx` のコンポーネントはそのまま `async` 関数にできます。`c.html()` や `c.render()` で描画すると自動で `await` されますが、さらに `hono/jsx/streaming` の `Suspense` と `renderToReadableStream()` を組み合わせると、ページの枠組みを即座に送信し、時間のかかるデータ取得が完了した部分だけ後から流し込めます。
+Hono JSX のコンポーネントは `async` 関数として直接書けます。時間のかかるデータ取得を `<Suspense>` で囲み、`jsxRenderer(..., { stream: true })` を有効にすると、ヘッダーなどの枠を先にブラウザへ送信し、データが揃った部分から順に流し込めます。
 
 ```mermaid
-sequenceDiagram
-  participant B as Browser
-  participant H as Hono (SSR)
-  participant DB as D1 / 外部API
-
-  B->>H: GET /ui/dashboard
-  H-->>B: HTML枠組み + Suspense fallback ("読み込み中...") を即送信
-  H->>DB: Async Component がデータ取得
-  DB-->>H: タスク一覧を返却
-  H-->>B: 完了したHTMLチャンクをストリーム送信して差し替え
+flowchart LR
+  Req["GET /dashboard"] --> R["jsxRenderer (stream: true)"]
+  R -- "1. 先に送信" --> Shell["HTML 外枠 + fallback 表示"]
+  R -- "2. DB取得完了後に送信" --> Chunk["Asyncコンポーネントの結果を差し込み"]
 ```
 
 ```tsx
-import { Hono } from 'hono';
-import { ErrorBoundary } from 'hono/jsx';
-import { renderToReadableStream, Suspense } from 'hono/jsx/streaming';
+import { Suspense } from 'hono/jsx';
 
-const AsyncTaskStats = async () => {
-  const stats = await loadHeavyStats();
-  return <p>完了率: {stats.rate}%</p>;
+const SlowStats = async () => {
+  await new Promise((r) => setTimeout(r, 300));
+  return <p>登録件数：42 件</p>;
 };
 
-const app = new Hono();
-
-app.get('/ui/dashboard', (c) => {
-  const stream = renderToReadableStream(
-    <html lang="ja">
-      <body>
-        <h1>ダッシュボード</h1>
-        <ErrorBoundary fallback={<p>集計の取得に失敗しました</p>}>
-          <Suspense fallback={<p>集計を読み込み中...</p>}>
-            <AsyncTaskStats />
-          </Suspense>
-        </ErrorBoundary>
-      </body>
-    </html>,
-  );
-
-  return c.body(stream, {
-    headers: { 'Content-Type': 'text/html; charset=UTF-8' },
-  });
-});
+app.get('/dashboard', (c) =>
+  c.render(
+    <Suspense fallback={<p>集計中...</p>}>
+      <SlowStats />
+    </Suspense>,
+  ),
+);
 ```
 
-## セキュリティとv5での型定義
+描画途中のエラーを局所的に捕捉したいときは `<ErrorBoundary fallback={<p>表示に失敗しました</p>}>` でコンポーネントを囲みます。
 
-Hono JSX を実務で使ううえで、2つの注意点があります。
+### Hono v5でのJSX型変更メモ
 
-まず `{task.title}` のようなテキスト埋め込みは自動で HTML エスケープされるためそのまま XSS になることはありませんが、`href={userUrl}` や `src={userUrl}` へ `javascript:alert(1)` が渡されるとそのまま出力されます。ユーザー入力を URL 属性へ渡すときは `https:` や `http:` などの許可プロトコルかを事前に検証します（生の HTML を差し込む `dangerouslySetInnerHTML` も信頼済み文字列以外には使いません）。
+Hono v5 では次章で学ぶ Signals を JSX 属性へ直接渡せるようになったため、`JSX.IntrinsicElements` の属性型が `T | SignalLike<T>` になりました。自作コンポーネントで標準属性の型を参照し、文字列メソッドを呼ぶ前に型を絞り込む必要がある点だけ覚えておいてください。
 
-もう1点は Hono v5 の属性型です。次章で学ぶ Signals を直接 JSX 属性へ渡せるようになったため、`JSX.IntrinsicElements['a']` などの属性型が **`T | SignalLike<T>`** に広がりました。props から属性値を直接参照する場合は `typeof props.href === 'string'` のように型を絞り込んでから使います。
-
-```tsx
-import type { JSX } from 'hono/jsx';
-
-const SafeLink = (props: JSX.IntrinsicElements['a']) => {
-  const isExternal =
-    typeof props.href === 'string' && props.href.startsWith('https://');
-  return <a {...props} rel={isExternal ? 'noopener noreferrer' : undefined} />;
-};
-```
-
-次章ではブラウザ側で動く軽量ランタイム `hono/jsx/dom` と、Hono v5 の新機能である Signals（`signal`・`computed`・`effect`）を使って、タスク管理 API とつながるインタラクティブな UI を作ります。
+次章ではブラウザ側で動くクライアント JSX（`hono/jsx/dom`）と、Hono v5 で実験的に追加されたリアクティブな状態管理 `hono/jsx/signal`（`signal`・`computed`・`effect`）を学びます。

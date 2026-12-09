@@ -2,225 +2,102 @@
 title: "Handler・Service・Repositoryの責務分離"
 ---
 
-第10章でルートを別ファイルへ分けましたが、まだタスクのデータ操作（`Map` の読み書きや存在確認）が Handler の中に直接書かれています。このまま次章で Cloudflare D1（SQL）を導入すると、Handler が HTTP の解釈・業務ルール・SQL クエリのすべてを抱え込んでしまいます。
-
-アプリケーションを **Handler・Service・Repository** の3層に分け、データ保存先を差し替えても業務ルールとテストが壊れない構造を作ります。
+Handler の中に SQL や業務ルールを直接書き始めると、データベースを変えるたびにルート全体へ手を入れる羽目になります。ここでは HTTP・業務ルール・データ保存を3つの層に分け、小さなコードでテストしやすい構造を作ります。
 
 ## 3層の役割と依存の向き
 
-責務分離で最も大切なのは、各層が参照する対象を一方通行にそろえることです。
+各層の責務を1つずつに絞り、依存を一方向（Handler → Service → Repository）に揃えます。
 
 ```mermaid
 flowchart LR
-  HTTP["HTTP Request / Response"] --> Handler["Handler (routes/)<br/>c.req / c.json の変換だけ"]
-  Handler --> Service["Service (services/)<br/>業務ルール・AppError送出<br/>HonoのContextに依存しない"]
-  Service --> Repo["TaskRepository (interface)<br/>データ操作の契約"]
-  Fake["InMemoryTaskRepository<br/>高速テスト・開発用"] -. "implements" .-> Repo
-  D1["D1TaskRepository (次章)<br/>Cloudflare D1 / SQL"] -. "implements" .-> Repo
+  H["Handler<br/>HTTPの変換だけを担当"] --> S["Service<br/>業務ルールを担当"]
+  S --> I["Repository Interface<br/>保存の抽象"]
+  M["InMemoryRepo<br/>テスト用"] -. 実装 .-> I
+  D["D1Repo<br/>本番用（第12章）"] -. 実装 .-> I
 ```
 
-| 層 | 扱う対象 | 依存させない対象 |
-|---|---|---|
-| Handler | `Context`、`c.req.valid()`、`c.json()`、Service | SQL、`D1Database`、業務ルールの細部 |
-| Service | ドメイン型、`AppError`、Repository インターフェース | `Context`、HTTP ステータス、SQL 方言 |
-| Repository | 永続化先（`Map` や `D1Database`）の読み書き | HTTP、認証ヘッダー、レスポンス JSON の形 |
+- Handler はリクエストを受け取って Service を呼び、戻り値を `c.json()` で返すだけに留めます。
+- Service は「件数上限」や「タイトル重複の禁止」といった業務ルールを持ち、HTTP の `Context` に依存しません。
+- Repository はデータの読み書きだけを抽象化し、保存先がメモリでも Cloudflare D1 でも同じインターフェースで差し替えられるようにします。
 
-たとえば Service の引数に `c: Context` を渡してしまうと、Service 単体のテストをするためだけに Hono のモックが必要になり、分離した意味が薄れます。Service は普通の TypeScript 関数として書きます。
+## RepositoryインターフェースとServiceの最小実装
 
-## Repositoryインターフェースの定義
+まず保存の契約をインターフェースで定義し、その契約だけを見る `MemoService` を書きます。
 
-保存先の中身を抽象化する `TaskRepository` 型と、インメモリ実装を `src/repositories/task-repository.ts` に定義します。
+```ts
+import { AppError } from './errors';
 
-```ts:src/repositories/task-repository.ts
-import type { Task } from '../types/task';
+export type Memo = { id: string; title: string };
 
-export type NewTaskRecord = {
-  id: string;
-  title: string;
-  completed: boolean;
-  createdAt: string;
-  updatedAt: string;
-};
+export interface MemoRepository {
+  findAll(): Promise<Memo[]>;
+  create(title: string): Promise<Memo>;
+}
 
-export type UpdateTaskRecord = {
-  title?: string;
-  completed?: boolean;
-  updatedAt: string;
-};
+export class MemoService {
+  constructor(private readonly repo: MemoRepository) {}
 
-export type TaskRepository = {
-  findAll: () => Promise<Task[]>;
-  findById: (id: string) => Promise<Task | null>;
-  create: (record: NewTaskRecord) => Promise<Task>;
-  update: (id: string, patch: UpdateTaskRecord) => Promise<Task | null>;
-  delete: (id: string) => Promise<boolean>;
-};
-
-export const createInMemoryTaskRepository = (): TaskRepository => {
-  const store = new Map<string, Task>();
-
-  return {
-    async findAll() {
-      return [...store.values()];
-    },
-    async findById(id) {
-      return store.get(id) ?? null;
-    },
-    async create(record) {
-      store.set(record.id, record);
-      return record;
-    },
-    async update(id, patch) {
-      const current = store.get(id);
-      if (!current) return null;
-
-      const updated: Task = {
-        ...current,
-        title: patch.title ?? current.title,
-        completed: patch.completed ?? current.completed,
-        updatedAt: patch.updatedAt,
-      };
-      store.set(id, updated);
-      return updated;
-    },
-    async delete(id) {
-      return store.delete(id);
-    },
-  };
-};
+  async createMemo(title: string): Promise<Memo> {
+    const existing = await this.repo.findAll();
+    if (existing.some((m) => m.title === title)) {
+      throw new AppError(409, 'DUPLICATE_TITLE', '同じタイトルのメモが既にあります');
+    }
+    return this.repo.create(title);
+  }
+}
 ```
 
-インメモリ実装であってもメソッドを `async`（`Promise` 返し）にしておくのがポイントです。次章で非同期 I/O を伴う D1 実装へ差し替えるとき、Service や Handler の呼び出し側を1行も書き換えずに済みます。
+`MemoService` には `Hono` も `Context` も SQL も出てきません。そのため業務ルールの変更が HTTP や DB に波及しにくくなります。
 
-## Serviceによる業務ルールの集約
+## HandlerからServiceを呼び出す
 
-`src/services/task-service.ts` は `TaskRepository` を引数で受け取り（依存性注入）、ID 発行、タイムスタンプ付与、存在しない場合の `AppError` 送出を担当します。
+Handler 側は引数で受け取った `service`（または `c.var` 経由で注入したインスタンス）を呼ぶだけです。
 
-```ts:src/services/task-service.ts
-import { AppError } from '../errors';
-import type { TaskRepository } from '../repositories/task-repository';
-import type { CreateTaskInput, UpdateTaskInput } from '../schemas/task';
-
-export const createTaskService = (repo: TaskRepository) => {
-  return {
-    list() {
-      return repo.findAll();
-    },
-
-    async getById(id: string) {
-      const task = await repo.findById(id);
-      if (!task) {
-        throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found');
-      }
-      return task;
-    },
-
-    create(input: CreateTaskInput) {
-      const now = new Date().toISOString();
-      return repo.create({
-        id: crypto.randomUUID(),
-        title: input.title,
-        completed: false,
-        createdAt: now,
-        updatedAt: now,
-      });
-    },
-
-    async update(id: string, input: UpdateTaskInput) {
-      const updated = await repo.update(id, {
-        title: input.title,
-        completed: input.completed,
-        updatedAt: new Date().toISOString(),
-      });
-      if (!updated) {
-        throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found');
-      }
-      return updated;
-    },
-
-    async remove(id: string) {
-      const deleted = await repo.delete(id);
-      if (!deleted) {
-        throw new AppError(404, 'TASK_NOT_FOUND', 'Task not found');
-      }
-    },
-  };
-};
-
-export type TaskService = ReturnType<typeof createTaskService>;
-```
-
-## 薄いHandlerの実装
-
-業務ルールを Service へ移したことで、`src/routes/tasks.ts` の各 Handler は入力を受け取り Service を呼んで結果を JSON で返すだけの3〜5行に縮みます。
-
-```ts:src/routes/tasks.ts
+```ts
 import { Hono } from 'hono';
-import { validate } from '../lib/validator';
-import {
-  createTaskSchema,
-  taskParamSchema,
-  updateTaskSchema,
-} from '../schemas/task';
-import type { TaskService } from '../services/task-service';
+import { z } from 'zod';
+import { validate } from './validate';
+import type { MemoService } from './memo-service';
 
-export const createTasksRoute = (getService: () => TaskService) => {
-  return new Hono()
-    .get('/', async (c) => {
-      const tasks = await getService().list();
-      return c.json({ tasks });
-    })
-    .post('/', validate('json', createTaskSchema), async (c) => {
-      const task = await getService().create(c.req.valid('json'));
-      return c.json({ task }, 201);
-    })
-    .get('/:id', validate('param', taskParamSchema), async (c) => {
-      const { id } = c.req.valid('param');
-      const task = await getService().getById(id);
-      return c.json({ task });
-    })
-    .patch(
-      '/:id',
-      validate('param', taskParamSchema),
-      validate('json', updateTaskSchema),
-      async (c) => {
-        const { id } = c.req.valid('param');
-        const task = await getService().update(id, c.req.valid('json'));
-        return c.json({ task });
-      },
-    )
-    .delete('/:id', validate('param', taskParamSchema), async (c) => {
-      const { id } = c.req.valid('param');
-      await getService().remove(id);
-      return c.body(null, 204);
+const createSchema = z.object({ title: z.string().trim().min(1).max(100) });
+
+export const createMemoRoutes = (service: MemoService) =>
+  new Hono()
+    .post('/memos', validate('json', createSchema), async (c) => {
+      const memo = await service.createMemo(c.req.valid('json').title);
+      return c.json(memo, 201);
     });
-};
 ```
 
-`getService` 関数経由で取得する形にしておくと、次章で `c.env.DB`（リクエストごとに渡される Workers の Binding）から Service を組み立てる構成へ自然に拡張できます。
+Service が投げた `AppError(409, ...)` はそのまま第8章の `app.onError()` に届くため、Handler に `try / catch` を並べる必要もありません。
 
-## Service単体テスト
+## モックRepositoryでServiceを単体テストする
 
-Service は Hono に一切依存していないため、HTTP リクエストを組み立てずに業務ルールだけを直接テストできます。既存の `app.request()` テストと新しい Service 単体テストの両方が通る状態を保ちます。
+Repository をインターフェースにしておくと、データベースを起動せずに業務ルールだけを数行で検証できます。
 
-```ts:test/task-service.test.ts
-import { describe, expect, test } from 'vitest';
-import { AppError } from '../src/errors';
-import { createInMemoryTaskRepository } from '../src/repositories/task-repository';
-import { createTaskService } from '../src/services/task-service';
+```ts
+import { describe, expect, it } from 'vitest';
+import { MemoService, type Memo, type MemoRepository } from './memo-service';
 
-describe('TaskService', () => {
-  test('存在しないIDの更新は TASK_NOT_FOUND を投げる', async () => {
-    const service = createTaskService(createInMemoryTaskRepository());
+const makeInMemoryRepo = (): MemoRepository => {
+  const items: Memo[] = [];
+  return {
+    findAll: async () => items,
+    create: async (title) => {
+      const memo = { id: crypto.randomUUID(), title };
+      items.push(memo);
+      return memo;
+    },
+  };
+};
 
-    await expect(
-      service.update('missing-id', { completed: true }),
-    ).rejects.toMatchObject({
-      status: 404,
-      code: 'TASK_NOT_FOUND',
-    } satisfies Partial<AppError>);
+describe('MemoService', () => {
+  it('同じタイトルの二重登録を 409 で拒否する', async () => {
+    const service = new MemoService(makeInMemoryRepo());
+    await service.createMemo('買い物');
+    await expect(service.createMemo('買い物')).rejects.toMatchObject({ status: 409 });
   });
 });
 ```
 
-次章では `D1TaskRepository` を実装してデータを SQLite（Cloudflare D1）へ永続化し、Workers ランタイムに近い環境でテストする方法を学びます。
+次章ではこの `MemoRepository` の本番実装として Cloudflare D1 を接続し、`@cloudflare/vitest-pool-workers` で実際の D1 に対する結合テストを書きます。
