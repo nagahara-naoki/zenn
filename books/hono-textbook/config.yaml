@@ -1,31 +1,30 @@
 title: "Honoの教科書"
-summary: "基礎からHTTP、Web標準API、認証、テスト、OpenAPI、Hono RPC、マルチランタイムまで。TypeScriptで型安全なWeb APIを作りながら、Honoを体系的に学ぶ。"
+summary: "Hono v5対応。Web標準APIとHono CLIから始め、Zodバリデーション、エラー設計、テスト、Cloudflare D1、JWT認証・認可、Hono RPC、OpenAPI、マルチランタイム、Hono JSXとSignalsまでを、タスク管理APIを作りながら体系的に学ぶ。"
 topics: ["hono", "typescript", "cloudflare", "api", "backend"]
 published: true
 price: 0
 chapters:
   - 01-preface
   - 02-hono-intro
-  - 03-http-and-web-standard-api
-  - 04-setup-and-structure
-  - 05-routing-and-handler
-  - 06-request-and-response
-  - 07-context-bindings-variables
-  - 08-middleware
-  - 09-error-handling
-  - 10-typescript-and-validation
-  - 11-zod-validation
-  - 12-rest-api-crud
-  - 13-route-splitting-and-type-inference
-  - 14-handler-service-repository
-  - 15-cloudflare-d1
-  - 16-search-sort-pagination
-  - 17-authentication-and-authorization
-  - 18-jwt-and-api-security
-  - 19-hono-rpc-and-client
-  - 20-openapi
-  - 21-app-request-and-test-client
-  - 22-service-d1-workers-testing
-  - 23-multiruntime-and-adapters
-  - 24-streaming-sse-websocket-jsx
-  - 25-complete-task-api
+  - 03-first-app-and-cli
+  - 04-routing-and-http
+  - 05-request-and-response
+  - 06-context-and-middleware
+  - 07-validation-and-zod
+  - 08-error-handling
+  - 09-crud-and-testing
+  - 10-route-splitting-and-handlers
+  - 11-handler-service-repository
+  - 12-cloudflare-d1-and-testing
+  - 13-search-sort-pagination
+  - 14-authentication-and-jwt
+  - 15-authorization-and-security
+  - 16-hono-rpc-and-client
+  - 17-openapi-and-compatibility
+  - 18-multiruntime-and-adapters
+  - 19-streaming-sse-websocket
+  - 20-hono-jsx-ssr
+  - 21-client-jsx-and-signals
+  - 22-complete-task-api-and-agents
+  - 23-hono-v5-migration
+  - 24-appendix-cheatsheet
