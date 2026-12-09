@@ -2,81 +2,164 @@
 title: "認可とセキュリティ対策"
 ---
 
-認証が「誰か」を確かめる処理なら、**認可（Authorization）** は「その人にこの操作を許すか」を判定する処理です。ここでは 401 と 403 の切り分け、所有者チェックとロール制御、さらに Hono 標準のセキュリティ Middleware を整理します。
+JWT 検証を通過しても、それだけでは「ログインしている誰か」であることしか分かりません。他人のメモの ID を URL に指定して勝手に削除できたり、一般ユーザーが管理用 API を叩けたりすれば重大な脆弱性になります。
 
-## 401と403の使い分けと認可フロー
+ここでは **認可（Authorization）** の2大パターン（ロール認可と所有者チェック）、401・403・404 の判断基準、そして Hono 標準のセキュリティ Middleware（`cors`・`secureHeaders`・`bodyLimit`・`csrf`）の詳しいオプションと落とし穴を整理します。
 
-認証と認可は失敗時のステータスコードを明確に分けます。
+## 401・403・404の使い分けと認可フロー
 
-- `401 Unauthorized`：トークンがない、期限切れ、署名不正など「誰か特定できない」状態。
-- `403 Forbidden`：誰かは分かっているが、管理者権限がない・他人のリソースを編集しようとしたなど「許可されない」状態。
+アクセス拒否時のステータスコードは、攻撃者への情報露出とクライアントの制御しやすさを考えて選びます。
+
+| ステータス | 意味 | いつ返すか |
+|---|---|---|
+| `401 Unauthorized` | 未認証 | トークンなし、署名不正、有効期限切れ |
+| `403 Forbidden` | 権限不足 | ログイン済みだがロール不足、または他人のリソースに対する操作 |
+| `404 Not Found` | 対象が存在しない | そもそもデータがない、あるいは「存在自体を秘匿したい他人のプライベート資源」 |
 
 ```mermaid
 flowchart TD
-  Req["Request"] --> A{"JWT 検証 OK?"}
-  A -- "NG" --> R401["401 Unauthorized"]
-  A -- "OK" --> B{"ロール または 所有者一致?"}
-  B -- "NG" --> R403["403 Forbidden"]
-  B -- "OK" --> OK["Handler 実行 (200 / 204)"]
+  Req["HTTP Request"] --> Auth{"JWT 検証 OK?"}
+  Auth -- "NG" --> R401["401 Unauthorized"]
+  Auth -- "OK" --> Role{"ロール許可?"}
+  Role -- "NG" --> R403A["403 Forbidden (権限不足)"]
+  Role -- "OK" --> Owner{"所有者一致 or admin?"}
+  Owner -- "NG" --> R403B["403 Forbidden / 存在秘匿なら 404"]
+  Owner -- "OK" --> OK["処理を実行 (200 / 204)"]
 ```
 
-## ロール認可と所有者チェック
+## ロール認可（RBAC）と所有者チェック（IDOR対策）
 
-ロール単位の制御は再利用できる Middleware に切り出し、個々のリソースに対する所有者チェックは Service 層（または Handler）で実施します。
+API の認可には「役割で制限するロール認可」と「データの持ち主を確認する所有者チェック」の2層があります。
+
+### 1. ロール認可Middleware（requireRole）
+
+管理者専用エンドポイントのようにパス単位で役割を制限したいときは、再利用できる Middleware として切り出します。
 
 ```ts
+// src/middleware/require-role.ts
 import { createMiddleware } from 'hono/factory';
-import { AppError } from './errors';
+import { AppError } from '../lib/errors';
 import type { JwtUser } from './auth';
 
-type AuthVars = { Variables: { user: JwtUser } };
+type RoleEnv = { Variables: { user: JwtUser } };
 
-export const requireRole = (...roles: JwtUser['role'][]) =>
-  createMiddleware<AuthVars>(async (c, next) => {
-    if (!roles.includes(c.var.user.role)) {
+export const requireRole = (...allowedRoles: JwtUser['role'][]) =>
+  createMiddleware<RoleEnv>(async (c, next) => {
+    if (!allowedRoles.includes(c.var.user.role)) {
       throw new AppError(403, 'FORBIDDEN', 'この操作を実行する権限がありません');
     }
     await next();
   });
 
-// 所有者チェックの例（管理者か作成者本人のみ削除を許可）
-export const assertCanDelete = (user: JwtUser, ownerId: string) => {
+// 利用例: 認証 Middleware の後に並べる
+app.delete('/admin/users/:id', requireAuth, requireRole('admin'), (c) => {
+  return c.body(null, 204);
+});
+```
+
+### 2. 所有者チェックとIDOR（BOLA）対策
+
+Web API の脆弱性で最も多いのが、URL の `:id` を他人の ID へ書き換えるだけでデータを読めたり消せたりしてしまう **IDOR / BOLA（オブジェクトレベルの認可漏れ）** です。
+
+```ts
+// NG: 認証済みかだけ確認して、メモの持ち主を確認していない
+app.delete('/memos/:id', requireAuth, async (c) => {
+  await repo.deleteById(c.req.param('id'));
+  return c.body(null, 204);
+});
+
+// OK: Service 層で所有者（または管理者）であることを必ず検証する
+export const assertCanAccessMemo = (user: JwtUser, ownerId: string) => {
   if (user.role !== 'admin' && user.sub !== ownerId) {
-    throw new AppError(403, 'FORBIDDEN', '他人のメモは削除できません');
+    throw new AppError(403, 'FORBIDDEN', '他人のメモにはアクセスできません');
   }
 };
 ```
 
-URL に他人の ID を渡してアクセスを試みる攻撃（IDOR / BOLA）を防ぐため、取得・更新・削除のすべての操作で `ownerId === c.var.user.sub`（あるいは SQL の `WHERE id = ? AND owner_id = ?`）を欠かさず検証します。
+さらに強固にするには、Repository の SQL でも `WHERE id = ? AND owner_id = ?` のように所有者条件を必ず付け、一覧取得（`GET /memos`）でも `WHERE owner_id = ?` で自分のデータだけを返す二重防御にします。
 
-## Hono標準のセキュリティMiddleware
+## Hono標準のセキュリティMiddleware詳解
 
-Web API として公開するときに最低限入れておきたい防御は、Hono の組み込み Middleware で数行ずつ追加できます。
+Web API をインターネットへ公開するときに必須となる防御策は、Hono の組み込み Middleware で設定できます。
+
+### 1. CORS（hono/cors）
+
+ブラウザ上のフロントエンドから別オリジンの API を呼ぶには CORS ヘッダーが必要です。許可するオリジン・メソッド・ヘッダーを最小限に絞ります。
 
 ```ts
-import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { secureHeaders } from 'hono/secure-headers';
-import { bodyLimit } from 'hono/body-limit';
-import { csrf } from 'hono/csrf';
 
-const app = new Hono();
+// NG: credentials: true と origin: '*' は仕様上併用できずセキュリティ的にも危険
+app.use('/api/*', cors({ origin: '*', credentials: true }));
+
+// OK: 許可するオリジンを環境に応じて明示する
+app.use(
+  '/api/*',
+  cors({
+    origin: ['https://app.example.com'],
+    allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'Authorization'],
+    exposeHeaders: ['X-Request-Id'],
+    maxAge: 600,
+    credentials: true,
+  }),
+);
+```
+
+### 2. セキュリティヘッダー（hono/secure-headers）
+
+`secureHeaders()` を全ルートへ登録するだけで、`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy`、`Strict-Transport-Security` などの防御ヘッダーが一括付与されます。HTML ページを返すアプリでは `contentSecurityPolicy` オプションでスクリプトの読み込み元も制限できます。
+
+```ts
+import { secureHeaders } from 'hono/secure-headers';
 
 app.use('*', secureHeaders());
-app.use('/api/*', cors({ origin: ['https://app.example.com'], credentials: true }));
-app.use('/api/*', bodyLimit({ maxSize: 1024 * 100 })); // 100KB 上限
+```
+
+### 3. リクエストボディサイズ制限（hono/body-limit）
+
+巨大な JSON ペイロードを送りつけてメモリを枯渇させる攻撃を防ぐため、`bodyLimit()` で上限サイズを設けます。通常の JSON API であれば 50KB〜100KB 程度で十分です。
+
+```ts
+import { bodyLimit } from 'hono/body-limit';
+
+app.use(
+  '/api/*',
+  bodyLimit({
+    maxSize: 100 * 1024, // 100KB
+    onError: (c) =>
+      c.json(
+        { error: { code: 'PAYLOAD_TOO_LARGE', message: 'リクエストサイズの上限を超えています' } },
+        413,
+      ),
+  }),
+);
+```
+
+### 4. CSRF保護（hono/csrf）
+
+Cookie を使って認証情報を送る API（セッション Cookie や Cookie 保存型 JWT）では、外部サイトからの不正フォーム送信を防ぐために `hono/csrf` を適用します。`Origin` ヘッダーと `Sec-Fetch-Site` ヘッダーを検査し、許可したオリジン以外の状態変更リクエスト（`POST` / `PATCH` / `DELETE` 等）を `403` で拒否します。
+
+```ts
+import { csrf } from 'hono/csrf';
+
 app.use('/api/*', csrf({ origin: 'https://app.example.com' }));
 ```
 
-それぞれの役割は次のとおりです。
+## Rate Limit・Brute Force対策とログの機密保護
 
-| Middleware | 防ぐリスクとポイント |
-|---|---|
-| `secureHeaders()` | `X-Content-Type-Options` や `X-Frame-Options` など主要なセキュリティヘッダーを自動付与 |
-| `cors()` | 許可するフロントエンドのオリジンを明示（`credentials: true` と `origin: '*'` は併用しない） |
-| `bodyLimit()` | 巨大なリクエストボディによるメモリ枯渇（DoS）を防止 |
-| `csrf()` | Cookie 認証を使う際のクロスサイトリクエストフォージェリを `Origin` 検査で防止 |
+ログインエンドポイント（`POST /auth/token`）や公開検索 API は、短時間の大量アクセス（ブルートフォース攻撃やスクレイピング）の標的になります。Cloudflare Workers で運用する場合は、アプリ内部のメモリカウンタではなく、エッジ前段の **Cloudflare WAF / Rate Limiting** や Workers の Rate Limiting Binding で IP・アカウント単位の回数制限を掛けるのが確実です。
 
-さらに公開 API では Cloudflare の Rate Limiting や WAF を前段に置くと、ブルートフォース攻撃やスパイク通信からアプリを守れます。
+またログ出力時には、`Authorization` ヘッダー、`Cookie`、パスワード、トークン文字列をそのまま `console.log()` へ流さないルールを徹底します。
 
-これで第4部の実務機能が一通り揃いました。次章から第5部に入り、Hono ならではの強みである型安全な RPC クライアント（`hc`）から順に、OpenAPI・マルチランタイム・リアルタイム通信・Hono JSX & Signals までを学びます。
+## セキュリティチェックリスト
+
+公開前に最低限確認しておきたい項目をまとめます。
+
+- すべての保護ルートで認証（401）と認可（403 / 所有者チェック）が自動テストされているか
+- `JWT_SECRET` などの秘密鍵がコードや `wrangler.jsonc` に残っていないか
+- `cors()` の `origin` が本番フロントエンドのオリジンに絞られているか
+- `secureHeaders()` と `bodyLimit()` が有効になっているか（Cookie 認証なら `csrf()` も）
+- 500 エラー時にスタックトレースや SQL エラー詳細がレスポンスへ漏れていないか
+
+これで第4部の実務機能（検索・認証・認可・セキュリティ）が揃いました。次章から第5部に入り、Hono ならではの強力な武器である **Hono RPC（`hono/client`）** を使った型安全なフロントエンド連携を学びます。
