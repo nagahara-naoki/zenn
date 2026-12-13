@@ -1,189 +1,167 @@
 ---
-title: "ルート分割とHandler設計"
+title: "ルートを分けても型を保つ"
 ---
 
-エンドポイントが5本、10本と増えてくると、1つの `src/index.ts` にすべてのルートを書き並べるのはすぐに限界を迎えます。しかし Hono では単にファイルを分けるだけでは不十分です。Hono のルート定義は **実行時のルーティング表であると同時に、TypeScript の型情報（`AppType`）の蓄積** でもあるため、分け方を間違えると `testClient()` や第16章の Hono RPC の型推論が切れてしまいます。
+第9章ではエディターに `client.memos` と入力すると、呼び出せるメソッドが表示されました。ところがファイルを分けると、`GET /api/memos/42` に応答が返っても、補完の候補から `memos` が消えることがあります。
 
-ここでは型推論を壊さずにファイルを分割する `app.route()`・`app.basePath()`・`createFactory()` の API を詳しく解説し、さらに Hono v5 で実験的に追加された `hono/handler`（`defineHandler()`）の仕組みまで整理します。
+このときはHonoに登録したルートとTypeScriptが推論した型を別々に調べます。`src/memos.ts` と `src/routes.ts` では、両者の関係が分かるようにメモの保存処理を省いています。
 
-## app.route()によるサブルーター結合
+## 親アプリに登録されたパス
 
-Hono でルートを分割する基本は、機能単位（`/health`、`/memos`、`/auth` など）で小さな `Hono` インスタンスを別ファイルに作り、親アプリから `app.route(prefix, subApp)` で合流させる方法です。
-
-```mermaid
-flowchart LR
-  Main["src/index.ts<br/>basePath('/api')"] --> R1["routes/health.ts<br/>app.route('/health', healthRoute)"]
-  Main --> R2["routes/memos.ts<br/>app.route('/memos', memosRoute)"]
-  Main --> T["export type AppType = typeof app"]
+```sh
+pnpm exec hono routes src/routes.ts
+pnpm exec hono request /api/memos/42 src/routes.ts
 ```
 
-サブルーター側では、先頭プレフィックス（`/memos`）を含めず `/` や `/:id` のように相対パスで定義します。
+2つ目のコマンドで `{"id":"42"}` が返ります。`/api/memos/42` のパスを3つに分けると、どの部分を親と子のどちらで指定したかが分かります。
 
-```ts
-// src/routes/memos.ts
-import { Hono } from 'hono';
-import { z } from 'zod';
-import { validate } from '../validate';
+| パス | どこで決めたか | 役割 |
+| --- | --- | --- |
+| `/api` | 親の `basePath('/api')` | API全体の共通部分 |
+| `/memos` | 親の `route('/memos', memos)` | メモのルートをまとめる場所 |
+| `/42` | 子の `get('/:id', ...)` | 個別のメモのID |
 
-const createSchema = z.object({ title: z.string().trim().min(1).max(100) });
+まず、親アプリで共通のパスを指定します。
 
-export const memosRoute = new Hono()
-  .get('/', (c) => c.json({ items: [] }))
-  .get('/:id', (c) => c.json({ id: c.req.param('id') }))
-  .post('/', validate('json', createSchema), (c) => {
-    return c.json({ id: crypto.randomUUID(), title: c.req.valid('json').title }, 201);
-  });
-```
-
-親ファイルでは `app.basePath('/api')` で共通プレフィックスを付け、`app.route()` で子ルートを接続します。
-
-```ts
-// src/index.ts
-import { Hono } from 'hono';
-import { memosRoute } from './routes/memos';
+```ts:src/routes.ts
+import { Hono } from 'hono'
+import { memos } from './memos.ts'
 
 const app = new Hono()
   .basePath('/api')
   .get('/health', (c) => c.json({ status: 'ok' }))
-  .route('/memos', memosRoute);
+  .route('/memos', memos)
 
-export type AppType = typeof app;
-export default app;
+export type AppType = typeof app
+export default app
 ```
 
-これで `GET /api/health`、`GET /api/memos`、`GET /api/memos/:id`、`POST /api/memos` が1つの型 `AppType` として結合されます。サブルーター側にも `/memos` を書いてしまうと `/api/memos/memos` のようにパスが二重になるため、プレフィックスは必ず親側の `.route('/memos', ...)` だけに置きます。
+`basePath()` は共通のパスを付けてルートを登録できるアプリを返します。この例では、すべてのパスの先頭に `/api` が付きます。そこに `route('/memos', memos)` で子アプリのルートをまとめて登録します。
 
-### app.basePath() と app.route() の違い
+親に登録されるのは、`route()` を呼んだ時点で子にあるルートだけです。後から子にルートを追加しても親には反映されないので、先に子のルートを定義します。
 
-- `app.basePath('/api')`：新しいプレフィックス付きインスタンスを返し、以降のルート登録すべてに `/api` を自動付与する。バージョン接頭辞（`/api/v1`）の統一に向いている。
-- `app.route('/memos', subApp)`：別ファイルで作ったサブルーターを丸ごとマウントし、子ルーターの型を親へ合流させる。
+## 子アプリに書くパス
 
-## メソッドチェーンが必要な理由（型推論が壊れる例）
-
-Hono の `.get()` や `.route()` は、新しいルート型を付け足した新しい型付きの `Hono` インスタンスを戻り値として返します。そのためチェーンを切って文を分けると、実行時は問題なく動いても型情報が消えてしまいます。
+`src/memos.ts` の末尾にあるルート定義です。`createMemo` はこの後で見ます。
 
 ```ts
-// NG: チェーンしていないため typeof app に '/memos' の型が乗らない
-const badApp = new Hono();
-badApp.get('/memos', (c) => c.json({ items: [] }));
-export type BadAppType = typeof badApp; // 空のルート型になる
-
-// OK: チェーンした戻り値を受け取って typeof で型を取り出す
-const goodApp = new Hono().get('/memos', (c) => c.json({ items: [] }));
-export type GoodAppType = typeof goodApp; // '/memos' の型が完全に残る
+export const memos = new Hono()
+  .get('/', (c) => c.json({ items: [] }))
+  .get('/:id', (c) => c.json({ id: c.req.param('id') }))
+  .post('/', ...createMemo)
 ```
 
-なお `app.use()` や `app.onError()` のようにルート型へ影響しない設定を先に済ませてから、末尾の `const routes = app.get(...).route(...)` でルートだけをチェーンする書き方なら、型推論を保ったまま見通しも良く保てます。
+親が `/api/memos` までを指定しているので、子に書くのは `/:id` だけです。子にも `get('/memos/:id', ...)` と書くと、パスは `/api/memos/memos/:id` になります。ファイルをまたぐと見つけにくい間違いなので、冒頭の `hono routes` でアプリ全体のパスを確認しましょう。
 
-## createFactory()でHandlerを別ファイルへ切り出す
+```mermaid
+flowchart TD
+  P["親の共通パス /api"] --> H["GET /health"]
+  P --> M["子の登録先 /memos"]
+  M --> L["GET /"]
+  M --> D["GET /:id"]
+  M --> C["POST /"]
+  classDef primary fill:#DBEAFE,stroke:#2563EB,color:#1E3A8A
+  class P,M primary
+  classDef support fill:#CCFBF1,stroke:#0F766E,color:#134E4A
+  class L,D,C support
+  classDef neutral fill:#F8FAFC,stroke:#64748B,color:#0F172A
+  class H neutral
+```
 
-ルート定義から Handler 関数だけを別ファイルへ分離したいとき、素の関数として切り出すとパスパラメータや `c.req.valid()` の型推論が失われます。
+## `get()` を呼ぶ前と後の型
+
+次の2例はどちらも `/memos` へのリクエストに応答します。違いは `typeof` で取り出せる型にあります。
 
 ```ts
-// NG: Context だけを注釈すると、パスパラメータや valid('json') の型が推論されない
-const badHandler = (c: Context) => {
-  const id = c.req.param('id'); // パス定義との整合性チェックが効かない
-  return c.json({ id });
-};
+// 1. 登録前の型を持つ変数を使う
+const badApp = new Hono()
+badApp.get('/memos', (c) => c.json({ items: [] }))
+export type BadAppType = typeof badApp // 空のルート型になる
+
+// 2. ルートを登録した後の型を使う
+const goodApp = new Hono().get('/memos', (c) => c.json({ items: [] }))
+export type GoodAppType = typeof goodApp // '/memos' の型が残る
 ```
 
-この問題を解決するのが `hono/factory` の `createFactory<AppEnv>()` です。`factory.createHandlers()` を使うと、バリデーション Middleware と Handler 本体を組にして型推論を保ったまま別ファイルへ切り出せます。
+`badApp` の型が決まるのは `new Hono()` を代入した時点です。後から `badApp.get(...)` を呼んでも、すでに宣言した変数の型がルートの追加に合わせて書き換わることはありません。
+
+一方、`get()` の戻り値の型には、追加したパスが含まれます。`const routes = app.get(...)` のように別の変数で受け取った場合は、`typeof routes` を公開します。第18章のRPCクライアントが使うのも、この登録後の型です。
+
+## 検証後の型をハンドラーに伝える
+
+作成処理が長くなり、ハンドラーを別の関数に移したとします。引数 `c` に `Context` と書くだけでは、`c.req.valid('json')` で取得する `title` の型が分からなくなります。
+
+戻り値の型を決めるのは、ハンドラーの直前に登録したバリデーターです。関数の宣言だけではどのバリデーターを使うかが分からないので、`createHandlers()` に検証処理とハンドラーを順に渡します。
 
 ```ts
-// src/handlers/create-memo.ts
-import { createFactory } from 'hono/factory';
-import { z } from 'zod';
-import { validate } from '../validate';
+import { Hono } from 'hono'
+import { createFactory } from 'hono/factory'
+import { validateTitle } from './validation.ts'
 
-type AppEnv = { Variables: { requestId: string } };
-const factory = createFactory<AppEnv>();
-
-const createSchema = z.object({ title: z.string().trim().min(1) });
-
-export const createMemoHandlers = factory.createHandlers(
-  validate('json', createSchema),
-  (c) => {
-    const { title } = c.req.valid('json'); // { title: string } と正確に推論
-    return c.json({ title, requestId: c.var.requestId }, 201);
-  },
-);
+const factory = createFactory()
+const createMemo = factory.createHandlers(validateTitle, (c) => {
+  const { title } = c.req.valid('json')
+  return c.json({ id: crypto.randomUUID(), title }, 201)
+})
 ```
 
-ルート側ではスプレッド構文で展開するだけで登録できます。
+`createHandlers()` が返した並びを `.post('/', ...createMemo)` と展開します。第17章で扱う `composeHandlers()` はまとめた1つのハンドラーを返すので、その場合は展開しません。
+
+## 子が200で親が404になる場合
+
+子アプリに後からルートを追加した場合を、小さい例で確かめましょう。次の内容を `src/late.ts` に保存して、`node src/late.ts` を実行します。
+
+```ts:src/late.ts
+import { Hono } from 'hono'
+
+const child = new Hono()
+const parent = new Hono().route('/api', child)
+child.get('/memos', (c) => c.json({ items: [] }))
+
+console.log((await child.request('/memos')).status)
+console.log((await parent.request('/api/memos')).status)
+```
+
+子に直接送ると200、親に送ると404になります。親が `route()` を呼んだときには、子にルートが1本もなかったからです。
+
+`child.get(...)` の行を `const parent = ...` より上に移し、もう一度実行してみましょう。今度は両方が200になります。
+
+実際の応答と補完の様子を見比べると、どこを調べればよいかが分かります。
+
+| 起きたこと | 先に見る場所 |
+| --- | --- |
+| 子が200、親が404 | `route()` を呼んだ順番と、親が追加したパス |
+| 親も200、型だけ見えない | `typeof` で参照している変数がどの時点のものか |
+| 正しいパスに送っても400 | 子のバリデーターと、送ったデータの形式 |
+
+この例で404を直すには、行の入れ替えだけで十分です。型も共有したい場合は、`const child = new Hono().get(...)` のように登録後の型を残します。
+
+## 練習　親アプリからメモを取得する
+
+分割した後のルートを、`testClient()` から呼んでみます。パスのどの部分がプロパティになるかを予想してから、`test/routes.test.ts` に次を保存しましょう。
 
 ```ts
-export const memosRoute = new Hono<AppEnv>().post('/', ...createMemoHandlers);
+import { testClient } from 'hono/testing'
+import { expect, it } from 'vitest'
+import app from '../src/routes.ts'
+
+it('親からメモの詳細を開ける', async () => {
+  const client = testClient(app)
+  const res = await client.api.memos[':id'].$get({ param: { id: '42' } })
+  expect(await res.json()).toEqual({ id: '42' })
+})
 ```
 
-`createFactory()` には他にも `factory.createMiddleware()` と `factory.createApp()` が備わっており、共通の `AppEnv` 型をアプリ全体で使い回したいときに便利です。一方で、従来の MVC フレームワークのように「すべてのハンドラーを `class MemoController` に押し込む」スタイルは Hono の型推論と相性が悪いため、関数ベース＋ `createFactory()` を基本にします。
+`pnpm exec vitest run test/routes.test.ts` を実行します。親の `basePath` を `/v1` に変更した場合は、どこを書き換えればよいでしょうか。
 
-## Hono v5のhono/handler（defineHandler・Experimental）
+:::details 解答
 
-Hono v5 では、ルート登録から完全に独立して型安全な Handler と Middleware を宣言できる `hono/handler` モジュールが実験的機能（Experimental）として導入されました。
+`client.api.memos` を `client.v1.memos` に変更します。子の `/:id` はそのままです。書き換える前に型チェックを実行すると、古いパスを使っている箇所を見つけられます。
 
-`defineHandler()` の大きな特徴は次の4点です。
+サンプル全体の型を調べるときは、第12章の `pnpm types` を実行した後で `pnpm check` を実行してください。
 
-- Standard Schema を直接受け取る：Zod・Valibot・ArkType のスキーマを `request`（`param` / `query` / `json` / `form` / `header` / `cookie` / `body`）へそのまま渡せる（`@hono/zod-validator` 不要）。
-- レスポンススキーマも宣言できる：`response: { 201: schema }` と書くことで戻り値の型契約を明示できる。
-- プレーンオブジェクト返却や `composeHandlers()`：シンプルな戻り値表現や複数 Middleware の合成に対応。
-- `handler.respondWith()` による単体テスト：`Hono` インスタンスへマウントせずに Handler 単体へ直接リクエストを流してテストできる。
+確認後は `src/routes.ts` を `basePath('/api')` に、`test/routes.test.ts` を `client.api.memos` に戻し、テストを再実行します。第17章でも `/api/memos` を使います。
 
-```ts
-import { Hono } from 'hono';
-import { defineHandler, defineMiddleware, composeHandlers } from 'hono/handler';
-import { z } from 'zod';
+:::
 
-const requireHeader = defineMiddleware({
-  request: { header: z.object({ 'x-client': z.string().min(1) }) },
-  async handler(c, input, next) {
-    c.header('x-echo-client', input.header['x-client']);
-    await next();
-  },
-});
-
-const createMemo = defineHandler({
-  request: {
-    json: z.object({ title: z.string().trim().min(1).max(100) }),
-  },
-  response: {
-    201: z.object({ id: z.string(), title: z.string() }),
-  },
-  handler(c, input) {
-    return c.json({ id: crypto.randomUUID(), title: input.json.title }, 201);
-  },
-});
-
-const app = new Hono().post('/memos', ...composeHandlers(requireHeader, createMemo));
-```
-
-単体テストでは次のようにアプリを作らず直接呼び出せます。
-
-```ts
-const res = await createMemo.respondWith(
-  new Request('http://localhost/memos', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title: 'v5 Handler' }),
-  }),
-);
-```
-
-### 従来の書き方とdefineHandler()の使い分け
-
-`hono/handler` はまだ Experimental 扱いのため、安定運用を最優先するプロジェクトでは `app.route()` ＋ `zValidator` ＋ `createFactory()` を主軸にしつつ、独立テストしたい箇所や新しい実験プロジェクトから `defineHandler()` を取り入れていくのが現実的です。
-
-## 見通しのよいディレクトリ構成の目安
-
-小〜中規模の API では、次のような浅いディレクトリ構成が迷いにくくおすすめです。
-
-```text
-src/
-├── index.ts          # 本番エントリーポイント（export default app / AppType）
-├── app.ts            # createApp() で Middleware・エラー・ルートを組み立て
-├── routes/           # 機能ごとのサブルーター（memos.ts, auth.ts）
-├── services/         # 業務ロジック（次章）
-├── repositories/     # データ永続化（次章・第12章）
-└── lib/              # errors.ts, validate.ts などの共通部品
-```
-
-次章ではこの構成のうち、HTTP 処理・業務ルール・データ保存を明確に分離する Handler・Service・Repository の責務分離を学びます。
+[ルートをグループ化する方法](https://hono.dev/docs/api/routing)・[Factoryヘルパー](https://hono.dev/docs/helpers/factory)

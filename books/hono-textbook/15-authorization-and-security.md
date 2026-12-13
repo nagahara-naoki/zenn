@@ -1,165 +1,151 @@
 ---
-title: "認可とセキュリティ対策"
+title: "自分のメモだけを読み書きする"
 ---
 
-JWT 検証を通過しても、それだけでは「ログインしている誰か」であることしか分かりません。他人のメモの ID を URL に指定して勝手に削除できたり、一般ユーザーが管理用 API を叩けたりすれば重大な脆弱性になります。
+AとBがそれぞれ「買い物」というメモを作りました。Bの一覧には1件だけ表示されます。では、BがAのメモのURLを直接開いたらどうなるでしょうか。
 
-ここでは **認可（Authorization）** の2大パターン（ロール認可と所有者チェック）、401・403・404 の判断基準、そして Hono 標準のセキュリティ Middleware（`cors`・`secureHeaders`・`bodyLimit`・`csrf`）の詳しいオプションと落とし穴を整理します。
+一覧からAのメモを除いても、URLを直接指定したときに読めては困ります。`workers/app.ts` でリクエストを受け取ってから `workers/repository.ts` でSQLを実行するまで、どこで持ち主を確認するのかを追います。
 
-## 401・403・404の使い分けと認可フロー
+## 個人メモの公開範囲と応答
 
-アクセス拒否時のステータスコードは、攻撃者への情報露出とクライアントの制御しやすさを考えて選びます。
+本書では非公開の個人メモを扱います。共有や管理者による閲覧は想定しません。持ち主は自分のメモを読み書きでき、他の利用者からは存在を確認できないようにします。
 
-| ステータス | 意味 | いつ返すか |
-|---|---|---|
-| `401 Unauthorized` | 未認証 | トークンなし、署名不正、有効期限切れ |
-| `403 Forbidden` | 権限不足 | ログイン済みだがロール不足、または他人のリソースに対する操作 |
-| `404 Not Found` | 対象が存在しない | そもそもデータがない、あるいは「存在自体を秘匿したい他人のプライベート資源」 |
+| 状況 | 応答 | この本での理由 |
+| --- | --- | --- |
+| 利用者を確認できない | 401 | 認証が必要 |
+| 自分のメモを取得した | 200 | 本人に表示できる |
+| 他の人のメモを指定した | 404 | 存在しない場合と同じ応答にする |
+| IDが存在しない | 404 | 自分が読めるメモに該当しない |
+
+権限がないことを認証済みの利用者に伝えるときは、`403 Forbidden` も使えます。たとえば、誰でも読めるページを管理者だけが編集できる場合です。
+
+個人のメモは存在するかどうかもほかの利用者に知らせたくありません。そこでBがAのメモを指定したときは、存在しないIDを指定したときと同じ404を返します。
+
+## 検証した利用者IDで所有者を絞る
+
+第14章で `d1Memos(c.env.DB, payload.data.sub)` に渡したのは、トークンを検証して得た利用者のIDです。ここで所有者を決めるので、各ハンドラーで所有者のIDを指定し直す必要はありません。
 
 ```mermaid
 flowchart TD
-  Req["HTTP Request"] --> Auth{"JWT 検証 OK?"}
-  Auth -- "NG" --> R401["401 Unauthorized"]
-  Auth -- "OK" --> Role{"ロール許可?"}
-  Role -- "NG" --> R403A["403 Forbidden (権限不足)"]
-  Role -- "OK" --> Owner{"所有者一致 or admin?"}
-  Owner -- "NG" --> R403B["403 Forbidden / 存在秘匿なら 404"]
-  Owner -- "OK" --> OK["処理を実行 (200 / 204)"]
+  T["検証済みの sub は B"] --> R["B 用のリポジトリを作る"]
+  R --> L["一覧・検索<br/>owner_id = B"]
+  R --> F["取得・更新・削除<br/>owner_id = B かつ id が一致"]
+  R --> C["作成<br/>owner_id に B を記録"]
+  classDef primary fill:#DBEAFE,stroke:#2563EB,color:#1E3A8A
+  class T primary
+  classDef support fill:#CCFBF1,stroke:#0F766E,color:#134E4A
+  class R support
+  classDef neutral fill:#F8FAFC,stroke:#64748B,color:#0F172A
+  class L,F,C neutral
 ```
 
-## ロール認可（RBAC）と所有者チェック（IDOR対策）
+ハンドラーが `c.var.repo` を読めるのは、その前のミドルウェアが `c.set('repo', ...)` を呼んでいるからです。`Variables` に型を書いても、ミドルウェアの実行順までは保証されません。一覧と詳細のどちらでも実行されるか、リクエストを送って確かめます。
 
-API の認可には「役割で制限するロール認可」と「データの持ち主を確認する所有者チェック」の2層があります。
+### IDを指定して1件読む
 
-### 1. ロール認可Middleware（requireRole）
-
-管理者専用エンドポイントのようにパス単位で役割を制限したいときは、再利用できる Middleware として切り出します。
+ハンドラーがパスから受け取るのはメモのIDです。IDが存在しない場合も、別の人のメモを指定した場合も、検索結果が空なら同じ `missing` を返します。
 
 ```ts
-// src/middleware/require-role.ts
-import { createMiddleware } from 'hono/factory';
-import { AppError } from '../lib/errors';
-import type { JwtUser } from './auth';
-
-type RoleEnv = { Variables: { user: JwtUser } };
-
-export const requireRole = (...allowedRoles: JwtUser['role'][]) =>
-  createMiddleware<RoleEnv>(async (c, next) => {
-    if (!allowedRoles.includes(c.var.user.role)) {
-      throw new AppError(403, 'FORBIDDEN', 'この操作を実行する権限がありません');
-    }
-    await next();
-  });
-
-// 利用例: 認証 Middleware の後に並べる
-app.delete('/admin/users/:id', requireAuth, requireRole('admin'), (c) => {
-  return c.body(null, 204);
-});
+  .get('/memos/:id', async (c) => {
+    const memo = await c.var.repo.find(c.req.param('id'))
+    if (!memo) return c.json(missing, 404)
+    return c.json(memo, 200)
+  })
 ```
 
-### 2. 所有者チェックとIDOR（BOLA）対策
-
-Web API の脆弱性で最も多いのが、URL の `:id` を他人の ID へ書き換えるだけでデータを読めたり消せたりしてしまう **IDOR / BOLA（オブジェクトレベルの認可漏れ）** です。
+リポジトリのSQLにはメモのIDと所有者の両方を条件に書きます。
 
 ```ts
-// NG: 認証済みかだけ確認して、メモの持ち主を確認していない
-app.delete('/memos/:id', requireAuth, async (c) => {
-  await repo.deleteById(c.req.param('id'));
-  return c.body(null, 204);
-});
-
-// OK: Service 層で所有者（または管理者）であることを必ず検証する
-export const assertCanAccessMemo = (user: JwtUser, ownerId: string) => {
-  if (user.role !== 'admin' && user.sub !== ownerId) {
-    throw new AppError(403, 'FORBIDDEN', '他人のメモにはアクセスできません');
-  }
-};
+    find(id) {
+      return db.prepare(
+        'SELECT ' + columns + ' FROM memos WHERE owner_id = ? AND id = ?'
+      ).bind(owner, id).first<Memo>()
+    },
 ```
 
-さらに強固にするには、Repository の SQL でも `WHERE id = ? AND owner_id = ?` のように所有者条件を必ず付け、一覧取得（`GET /memos`）でも `WHERE owner_id = ?` で自分のデータだけを返す二重防御にします。
+`owner` がBであれば、Aのメモは検索結果に出てきません。IDが推測しにくい形式であっても、この条件は必要です。
 
-## Hono標準のセキュリティMiddleware詳解
+### 一覧の件数を制限する順序
 
-Web API をインターネットへ公開するときに必須となる防御策は、Hono の組み込み Middleware で設定できます。
+第13章の `list()` では `WHERE owner_id = ?` に検索語とカーソルの条件を加えました。次の3件を新しい順に並べ、Bが1ページに2件ずつ表示する場合を考えます。
 
-### 1. CORS（hono/cors）
+| 新しい順 | 持ち主 | タイトル |
+| --- | --- | --- |
+| 1 | A | 買い物 |
+| 2 | A | 読書 |
+| 3 | B | 買い物 |
 
-ブラウザ上のフロントエンドから別オリジンの API を呼ぶには CORS ヘッダーが必要です。許可するオリジン・メソッド・ヘッダーを最小限に絞ります。
+全員のメモから新しい2件を選ぶと、どちらもAのメモです。その後でBのものだけを残すと、1ページ目は空になります。
+
+先にBのメモに絞ってから件数を制限すれば、「買い物」が1件表示されます。この順序は次のページを示す `next` の有無にも影響します。
+
+### 更新と削除の条件
+
+表示時だけ所有者を調べても、変更用のSQLがIDしか条件にしなければ、別の経路から書き換えられてしまいます。`rename` と `remove` の両方を見てください。
 
 ```ts
-import { cors } from 'hono/cors';
+    async rename(id, title) {
+      try {
+        return await db.prepare(
+          'UPDATE memos SET title = ? WHERE owner_id = ? AND id = ? RETURNING ' + columns
+        ).bind(title, owner, id).first<Memo>()
+      } catch (err) {
+        if (err instanceof Error &&
+          err.message.includes('UNIQUE constraint failed: memos.owner_id, memos.title')) {
+          return 'duplicate'
+        }
+        throw err
+      }
+    },
 
-// NG: credentials: true と origin: '*' は仕様上併用できずセキュリティ的にも危険
-app.use('/api/*', cors({ origin: '*', credentials: true }));
-
-// OK: 許可するオリジンを環境に応じて明示する
-app.use(
-  '/api/*',
-  cors({
-    origin: ['https://app.example.com'],
-    allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization'],
-    exposeHeaders: ['X-Request-Id'],
-    maxAge: 600,
-    credentials: true,
-  }),
-);
+    async remove(id) {
+      const result = await db.prepare(
+        'DELETE FROM memos WHERE owner_id = ? AND id = ?'
+      ).bind(owner, id).run()
+      return result.meta.changes === 1
+    },
 ```
 
-### 2. セキュリティヘッダー（hono/secure-headers）
+`UPDATE ... RETURNING` は変更した行を返します。該当行がなければ `first()` は `null` です。削除時には `meta.changes` が1かどうかを見ます。どちらも、対象を読み出してから別のSQLで変更する手順を省けます。
 
-`secureHeaders()` を全ルートへ登録するだけで、`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy`、`Strict-Transport-Security` などの防御ヘッダーが一括付与されます。HTML ページを返すアプリでは `contentSecurityPolicy` オプションでスクリプトの読み込み元も制限できます。
+タイトルを変更するときは、所有者とタイトルの一意制約に違反した場合だけ `'duplicate'` を返します。判定に使う例外メッセージはD1の実装に依存します。実行環境を更新したら `pnpm workers -t '重複する更新'` で、409が返り、元のタイトルが残ることを確認できます。
+
+## ブラウザから呼び出す場合の設定
+
+ブラウザ以外からの呼び出しでも所有者の確認は必要です。ここからは利用環境に応じて追加する、ブラウザやリクエストサイズに関する設定例です。今回のローカルテストには組み込んでいません。
+
+### 別のオリジンから応答を読むためのCORS
+
+画面とAPIでホスト名やポートが違うとき、ブラウザから応答を読めるようにする仕組みがCORSです。たとえば、指定の画面から `Authorization` 付きで呼びたい場合は、認証の前に次のような設定を置きます。
 
 ```ts
-import { secureHeaders } from 'hono/secure-headers';
+import { cors } from 'hono/cors'
 
-app.use('*', secureHeaders());
+app.use('/memos/*', cors({
+  origin: 'https://app.example.com',
+  allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowHeaders: ['Content-Type', 'Authorization'],
+}))
 ```
 
-### 3. リクエストボディサイズ制限（hono/body-limit）
+ブラウザは事前確認のために `OPTIONS` を送る場合があります。認証処理がこのリクエストを拒んでいないか、ブラウザのネットワーク欄で確認します。
 
-巨大な JSON ペイロードを送りつけてメモリを枯渇させる攻撃を防ぐため、`bodyLimit()` で上限サイズを設けます。通常の JSON API であれば 50KB〜100KB 程度で十分です。
+### Cookieと本文のサイズ制限
 
-```ts
-import { bodyLimit } from 'hono/body-limit';
+ブラウザがCookieを自動で送る構成では、別サイトから意図せず状態変更のリクエストが送られる場合も検討します。`hono/csrf` は対象となるメソッドやコンテンツタイプが決まっています。自分のフォームがどの形式で送信されるかを確認してから適用します。
 
-app.use(
-  '/api/*',
-  bodyLimit({
-    maxSize: 100 * 1024, // 100KB
-    onError: (c) =>
-      c.json(
-        { error: { code: 'PAYLOAD_TOO_LARGE', message: 'リクエストサイズの上限を超えています' } },
-        413,
-      ),
-  }),
-);
-```
+`bodyLimit()` は受け付ける本文全体の大きさを制限します。第6章でタイトルを100文字以内に制限していても、別のフィールドに大量のデータを入れて送ることはできます。2つの制限は単位も目的も違います。
 
-### 4. CSRF保護（hono/csrf）
+レスポンスにセキュリティ関連のヘッダーを設定するには `secureHeaders()` を使います。
 
-Cookie を使って認証情報を送る API（セッション Cookie や Cookie 保存型 JWT）では、外部サイトからの不正フォーム送信を防ぐために `hono/csrf` を適用します。`Origin` ヘッダーと `Sec-Fetch-Site` ヘッダーを検査し、許可したオリジン以外の状態変更リクエスト（`POST` / `PATCH` / `DELETE` 等）を `403` で拒否します。
+## 練習　Bが更新を試みた後の確認
 
-```ts
-import { csrf } from 'hono/csrf';
+BがAのメモに `PATCH` を送ると404が返りました。これだけで、Aのメモは変わっていないと判断できるでしょうか。
 
-app.use('/api/*', csrf({ origin: 'https://app.example.com' }));
-```
+:::details 解答
 
-## Rate Limit・Brute Force対策とログの機密保護
+応答を作る段階で404にしていても、すでに更新が実行された可能性があります。Aとして読み直し、元のタイトルと一致するか確かめます。次の実習では削除を試みた後にも、Aのメモが残っているかを調べます。
 
-ログインエンドポイント（`POST /auth/token`）や公開検索 API は、短時間の大量アクセス（ブルートフォース攻撃やスクレイピング）の標的になります。Cloudflare Workers で運用する場合は、アプリ内部のメモリカウンタではなく、エッジ前段の **Cloudflare WAF / Rate Limiting** や Workers の Rate Limiting Binding で IP・アカウント単位の回数制限を掛けるのが確実です。
+:::
 
-またログ出力時には、`Authorization` ヘッダー、`Cookie`、パスワード、トークン文字列をそのまま `console.log()` へ流さないルールを徹底します。
-
-## セキュリティチェックリスト
-
-公開前に最低限確認しておきたい項目をまとめます。
-
-- すべての保護ルートで認証（401）と認可（403 / 所有者チェック）が自動テストされているか
-- `JWT_SECRET` などの秘密鍵がコードや `wrangler.jsonc` に残っていないか
-- `cors()` の `origin` が本番フロントエンドのオリジンに絞られているか
-- `secureHeaders()` と `bodyLimit()` が有効になっているか（Cookie 認証なら `csrf()` も）
-- 500 エラー時にスタックトレースや SQL エラー詳細がレスポンスへ漏れていないか
-
-これで第4部の実務機能（検索・認証・認可・セキュリティ）が揃いました。次章から第5部に入り、Hono ならではの強力な武器である **Hono RPC（`hono/client`）** を使った型安全なフロントエンド連携を学びます。
+[アクセス権限の確認](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)・[CORS](https://hono.dev/docs/middleware/builtin/cors)・[CSRF対策の対象](https://hono.dev/docs/middleware/builtin/csrf)・[本文のサイズ制限](https://hono.dev/docs/middleware/builtin/body-limit)

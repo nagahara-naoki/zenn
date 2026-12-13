@@ -1,169 +1,187 @@
 ---
-title: "Handler・Service・Repositoryの責務分離"
+title: "保存先を変えると、どこを書き換えるのか"
 ---
 
-ルートをファイル分割しても、Handler の中に SQL クエリ・重複チェック・所有者検証・外部 API 呼び出しをそのまま詰め込んでしまうと、コードはすぐに見通しが悪くなります。データベースを変えたいだけなのに HTTP 層を丸ごと触る羽目になり、業務ルール1つをテストするためだけに DB 起動が必要になってしまいます。
+第8章で作ったアプリを再起動すると、`Map` は空になり、保存したメモを読み返せません。データベースに保存するように変えるとき、ルートや入力の検証も書き直す必要があるでしょうか。
 
-ここでは **Handler・Service・Repository** の3層に責務を分け、どの層が何を知ってよくて何を知ってはいけないのか、依存注入（DI）とテストの組み方、そして「あえて分割しすぎない判断基準」までを整理します。
+まず、`src/service.ts` と `test/service.test.ts` で、保存先によって変わる処理を切り分けます。ここまではデータベースがなくても試せます。
 
-## 3層の責務と一方向の依存
+## メモの保存処理を分ける
 
-各層の仕事を1つずつに絞り、依存の矢印を常に Handler → Service → Repository Interface の一方向に揃えます。
+第8章の作成ハンドラーが担当していた仕事を、順番に並べます。
+
+| 作業 | 保存先を変えるとどうなるか |
+| --- | --- |
+| 検証済みのタイトルを読む | `c.req.valid('json')` のまま |
+| IDと作成日時を用意する | これまでと同じ方法でよい |
+| メモを記録する | `store.set()` をデータベースへの書き込みに変える |
+| 作成したメモを返す | 成功時は201とJSONのまま |
+
+主に変わるのは3行目の「メモを記録する」です。メモを渡すだけで保存できる関数を用意すれば、呼び出し側にSQLを書く必要はありません。このようにデータの読み書きをまとめた部分を**リポジトリ**（Repository）と呼びます。
+
+HTTPの入出力はハンドラー（Handler）が、メモを作成する手順はサービス（Service）が担当します。メモを作るとき、この3つの間で値は次のように移ります。
 
 ```mermaid
-flowchart LR
-  H["Handler 層<br/>HTTP の入出力変換のみ"] --> S["Service 層<br/>業務ルール・認可・AppError"]
-  S --> I["Repository Interface<br/>保存・取得の契約だけ定義"]
-  M["InMemoryRepo (Fake)<br/>高速な単体テスト用"] -. 実装 .-> I
-  D["D1Repo (第12章)<br/>Cloudflare D1 本番用"] -. 実装 .-> I
+flowchart TD
+  H["ハンドラー<br/>c.req.valid から title を読む"] --> S["サービス<br/>ID と作成日時を付ける"]
+  S --> I["リポジトリの insert にメモを渡す"]
+  I --> T["テスト用の Map"]
+  I --> DB["Cloudflare D1"]
+  classDef primary fill:#DBEAFE,stroke:#2563EB,color:#1E3A8A
+  class H,S primary
+  classDef support fill:#CCFBF1,stroke:#0F766E,color:#134E4A
+  class I support
+  classDef neutral fill:#F8FAFC,stroke:#64748B,color:#0F172A
+  class T,DB neutral
 ```
 
-| 層 | 担当すること | 知ってはいけないこと |
-|---|---|---|
-| Handler | `c.req.valid()` 読み取り、Service 呼び出し、`c.json()` 返却 | SQL 構文、テーブル名、複雑な業務条件分岐 |
-| Service | 業務ルール（重複禁止・上限・状態遷移）、所有者認可、`AppError` 送出 | Hono の `Context`、HTTP ステータス以外の HTTP 詳細、D1 固有 API |
-| Repository | 永続化ストレージ（D1 やメモリ）との読み書き、DB 行 ↔ Domain 型変換 | HTTP リクエスト、認証トークン、業務ルール判断 |
+この2つの保存先のうち、1回の呼び出しで使うのはどちらか一方です。
 
-## Handlerが肥大化するアンチパターン（悪い例 vs 良い例）
+## 保存の成否とタイトルの重複
 
-```ts
-// NG: Handler に SQL・重複判定・整形が混在し、DB なしでは重複ルールすらテストできない
-app.post('/memos', validate('json', createSchema), async (c) => {
-  const { title } = c.req.valid('json');
-  const existing = await c.env.DB.prepare('SELECT id FROM memos WHERE title = ?').bind(title).first();
-  if (existing) {
-    return c.json({ error: { code: 'DUPLICATE_TITLE', message: '重複しています' } }, 409);
-  }
-  const id = crypto.randomUUID();
-  await c.env.DB.prepare('INSERT INTO memos (id, title) VALUES (?, ?)').bind(id, title).run();
-  return c.json({ id, title }, 201);
-});
-```
+ここからはメモAPIに「同じ人が同じタイトルのメモを2件作ることはできない」というルールを加えます。別の人なら同じタイトルを使えます。
 
-これを3層へ分けると、Handler はわずか数行の「HTTP と Service の橋渡し」になります。
+このルールは本書の例に固有のものです。同じ人が同名のメモをいくつも持てるようにするなら、重複の判定と第12章の一意制約を一緒に外します。
+
+リポジトリで使える操作とそれぞれの戻り値を `src/service.ts` に定義します。
 
 ```ts
-// OK: Handler は入力を取り出して Service を呼び、結果を JSON 化するだけ
-export const createMemoRoutes = (getService: (c: Context) => MemoService) =>
-  new Hono().post('/memos', validate('json', createSchema), async (c) => {
-    const memo = await getService(c).createMemo(c.req.valid('json').title);
-    return c.json(memo, 201);
-  });
-```
-
-## Repository InterfaceとServiceの設計
-
-まず保存の契約をインターフェースとして定義します。ここで返す型は DB の生カラム名（`created_at` のようなスネークケース）ではなく、アプリ内で扱いやすい Domain Model（`createdAt` のようなキャメルケース）に整えます。
-
-```ts
-// src/services/memo-service.ts
-import { AppError } from '../lib/errors';
-
-export type Memo = {
-  id: string;
-  title: string;
-  createdAt: string;
-};
+export type Memo = { id: string; title: string; createdAt: string }
+export type Cursor = Pick<Memo, 'id' | 'createdAt'>
+export type Filter = { q: string; limit: number; after?: Cursor }
 
 export interface MemoRepository {
-  findAll(): Promise<Memo[]>;
-  findByTitle(title: string): Promise<Memo | null>;
-  create(memo: Memo): Promise<Memo>;
-}
-
-export class MemoService {
-  constructor(private readonly repo: MemoRepository) {}
-
-  async listMemos(): Promise<Memo[]> {
-    return this.repo.findAll();
-  }
-
-  async createMemo(title: string): Promise<Memo> {
-    const duplicated = await this.repo.findByTitle(title);
-    if (duplicated) {
-      throw new AppError(409, 'DUPLICATE_TITLE', '同じタイトルのメモが既にあります');
-    }
-    const memo: Memo = {
-      id: crypto.randomUUID(),
-      title,
-      createdAt: new Date().toISOString(),
-    };
-    return this.repo.create(memo);
-  }
+  insert(memo: Memo): Promise<boolean>
+  find(id: string): Promise<Memo | null>
+  list(filter: Filter): Promise<Memo[]>
+  rename(id: string, title: string): Promise<Memo | null | 'duplicate'>
+  remove(id: string): Promise<boolean>
 }
 ```
 
-### ServiceへContext（c）を渡さない理由
+`insert` は保存できたら `true`、同じ人のタイトルと重なったら `false` です。接続が切れたときには例外を伝えます。どちらも `false` にすると、障害が起きたときに「別のタイトルにしてください」と伝えてしまいます。
 
-初学者がやりがちな失敗が、`service.createMemo(c)` のように Hono の `Context` をそのまま Service へ渡してしまうことです。`Context` を渡した瞬間に Service は HTTP リクエスト構造へ強く結びつき、CLI バッチやキュー処理から再利用できなくなり、単体テストでも `Context` のモックが必要になります。
+`find` は指定したメモが見つからなければ `null` を返します。`rename` は、変更するメモが見つからない場合は `null`、変更後のタイトルが別のメモと重なる場合は `'duplicate'` を返します。
 
-Service の引数には `title: string` や `userId: string` といった純粋なデータだけを渡し、戻り値も `Memo` のような素のオブジェクトを返します。業務上の異常は `AppError` を `throw` すれば、上位の `app.onError()` が自動で統一エラー JSON へ変換してくれます。
+`Cursor` は前のページの末尾の情報です。第13章のページ送りで使います。
 
-## 依存注入（DI）の2つのパターン
+## サービスでメモを作る
 
-Hono では外部の DI コンテナライブラリを使わなくても、次の2つのシンプルな方法で Service / Repository を差し替えられます。
-
-1. ファクトリー関数で注入する（`createApp(getRepo)`）：テストではインメモリ Repository を返し、本番では `c.env.DB` から `D1MemoRepository` を生成して返す関数を渡す。型が明快で最も扱いやすい。
-2. Middleware で `c.set('memoService', ...)` する：ルート数が多いアプリで、リクエストごとに Middleware が `new MemoService(new D1MemoRepository(c.env.DB))` を生成して `c.var.memoService` へ詰める。
-
-Cloudflare Workers では `c.env.DB` がリクエストごとに渡されるため、どちらの方式でも「リクエスト実行時に `c.env` から Repository を組み立てる」点が共通の約束事です。
-
-## トランザクション境界の考え方
-
-複数のテーブルを同時に更新する処理（たとえば注文作成と在庫減算など）では、途中で失敗したときに中途半端な状態を残さないトランザクション管理が必要です。
-
-Repository の細切れメソッドを Handler から個別に呼ぶとトランザクションの境界が崩れます。複数書き込みをまとめる必要がある場合は、Service 層の1メソッドを業務上の処理単位とし、Repository 側にまとまった操作（D1 なら第12章の `db.batch([...])`）を提供する設計にします。
-
-## Fake RepositoryによるService単体テスト
-
-テストダブルには振る舞いを簡易実装する Fake（インメモリ実装）と、呼び出し回数などを検証する Mock（`vi.fn()`）があります。Repository のテストには、実際の保存・検索の動きを再現できる Fake が最も壊れにくく効果的です。
+同じファイルの `memoService()` のうち、まず `create` を見てください。`page` の処理は第13章で詳しく扱います。
 
 ```ts
-// src/services/memo-service.test.ts
-import { describe, expect, it } from 'vitest';
-import { MemoService, type Memo, type MemoRepository } from './memo-service';
-
-const createFakeMemoRepo = (): MemoRepository => {
-  const rows: Memo[] = [];
+export function memoService(repo: Pick<MemoRepository, 'insert' | 'list'>) {
   return {
-    findAll: async () => [...rows],
-    findByTitle: async (title) => rows.find((m) => m.title === title) ?? null,
-    create: async (memo) => {
-      rows.push(memo);
-      return memo;
+    async create(title: string) {
+      const memo = {
+        id: crypto.randomUUID(),
+        title,
+        createdAt: new Date().toISOString(),
+      }
+      return (await repo.insert(memo)) ? memo : null
     },
-  };
-};
-
-describe('MemoService', () => {
-  it('新しいメモを作成し一覧で取得できる', async () => {
-    const service = new MemoService(createFakeMemoRepo());
-    const created = await service.createMemo('設計メモ');
-    const all = await service.listMemos();
-
-    expect(all).toEqual([created]);
-  });
-
-  it('同じタイトルの二重登録は 409 DUPLICATE_TITLE で拒否する', async () => {
-    const service = new MemoService(createFakeMemoRepo());
-    await service.createMemo('買い物');
-
-    await expect(service.createMemo('買い物')).rejects.toMatchObject({
-      status: 409,
-      code: 'DUPLICATE_TITLE',
-    });
-  });
-});
+    async page(filter: Filter) {
+      const rows = await repo.list({ ...filter, limit: filter.limit + 1 })
+      const items = rows.slice(0, filter.limit)
+      const last = items.at(-1)
+      const next = rows.length > filter.limit && last
+        ? { createdAt: last.createdAt, id: last.id }
+        : null
+      return { items, next }
+    },
+  }
+}
 ```
 
-HTTP も DB も一切使わないため、テストは数ミリ秒で完了し、業務ルールの変更に強いテストスイートになります。
+`create` の引数は検証済みのタイトルです。`Context` を渡す設計にすると、単体テストにもHTTPのデータが必要になります。文字列だけならテストからも、将来追加する一括登録の処理からも同じ関数を呼べます。
 
-## 分割しすぎない判断基準
+サービスは `insert` と `list` しか使いません。`Pick` で必要な2つだけを指定すると、テストのために削除や更新まで実装する手間が省けます。
 
-3層分離は常に必須ではありません。たとえばヘルスチェック（`GET /health`）や、単なる外部 API のプロキシ、あるいは単純な1テーブル参照だけの小さなツールにまで機械的に Service と Repository を作ると、ただの「横流しファイル」が増えるだけになります。
+## 同じタイトルを2回登録するテスト
 
-- 業務ルール・認可判定・複数操作の調整がある → Service を作る
-- DB の差し替えや SQL の隔離・単体テストの高速化が必要 → Repository を作る
-- 単純な疎通確認や固定 JSON 返却 → Handler に直接書く
+次のテストはメモリ上の `Map` を使います。キーをタイトルにして、1人分の重複を表現しています。
 
-「責務が増えたときに切り出す」柔軟さを持つことで、Hono らしい軽快さを保てます。次章ではこの `MemoRepository` の本番実装として Cloudflare D1 を接続し、`@cloudflare/vitest-pool-workers` で実際の SQLite に対する結合テストを書きます。
+```ts:test/service.test.ts
+import { expect, it } from 'vitest'
+import { memoService, type Memo } from '../src/service.ts'
+
+it('入力のタイトルを保ち、保存先が拒否したときはnullを返す', async () => {
+  const saved = new Map<string, Memo>()
+  const service = memoService({
+    async insert(memo) {
+      if (saved.has(memo.title)) return false
+      saved.set(memo.title, memo)
+      return true
+    },
+    async list() { return [...saved.values()] },
+  })
+  const first = await service.create('買い物')
+  expect(first?.title).toBe('買い物')
+  expect(await service.create('買い物')).toBeNull()
+  expect([...saved.values()]).toEqual([first])
+})
+```
+
+```sh
+pnpm exec vitest run test/service.test.ts
+```
+
+2回目の `create` が `null` を返し、最初のメモだけが残っていれば成功です。サービスのコードに `if (テスト中)` といった条件は要りません。このように、使う保存先を引数で渡す方法を依存注入と呼びます。
+
+このテストから分かるのは、保存先が重複を知らせたときにサービスが正しい値を返すことです。本当のSQLが重複を検出するかは別に確かめます。
+
+## 保存結果に応じたステータスコード
+
+`create()` が返すのは `Memo` か `null` です。その結果を受け取って、201か409かを決めるのはハンドラーです。次は第12章以降で使う `workers/app.ts` の作成ルートです。
+
+```ts
+  .post('/memos', validateTitle, async (c) => {
+    const memo = await memoService(c.var.repo).create(c.req.valid('json').title)
+    if (!memo) return c.json(duplicate, 409)
+    return c.json(memo, 201)
+  })
+```
+
+`c.var.repo` はリクエストを送った人のメモだけを扱うリポジトリです。保存処理は第12章で、利用者を特定する方法は第14・15章で説明します。まず `create` の結果とHTTPの応答の対応を見てください。
+
+| 保存先の結果 | サービスの結果 | HTTPの応答 |
+| --- | --- | --- |
+| `insert` が `true` | 作ったメモ | 201と作成済みのメモ |
+| `insert` が `false` | `null` | 409と `DUPLICATE_TITLE` |
+| 接続障害で例外が発生 | 例外が呼び出し元へ伝わる | 第7章の `onError` が500を返す |
+
+接続障害で例外が発生すると、処理は `if (!memo)` まで進みません。`await` で受け取った例外をすべて `null` に変えてしまうと、タイトルの重複と接続障害を区別できなくなります。
+
+### 接続障害のテスト
+
+次のテストではデータベースを止めずに、保存処理が例外を投げる状況を再現できます。`test/service.test.ts` の末尾に追加できます。
+
+```ts
+it('保存できなかった原因を重複として扱わない', async () => {
+  const service = memoService({
+    async insert() { throw new Error('DB unavailable') },
+    async list() { return [] },
+  })
+  await expect(service.create('買い物')).rejects.toThrow('DB unavailable')
+})
+```
+
+`pnpm exec vitest run test/service.test.ts` で前のテストと一緒に実行します。重複なら `null` が返り、障害なら例外が呼び出し元に伝わります。保存先を変えた後も、この2つを区別できるか確かめましょう。
+
+## 同時に届いた2件のリクエスト
+
+先にタイトルを検索し、見つからなければ保存する手順を想像してください。最初の書き込みが終わる前に、もう一方の処理が同じタイトルを検索すると、両方が「まだない」と判断します。
+
+そこで、保存時に同じ人の同名メモが2件できないよう、データベースにも条件を設定します。第12章ではタイトルが重複したときのSQLの実行結果から、`insert` が `false` を返すまでを追います。
+
+## 練習　サービスを分ける基準
+
+`GET /health` と `GET /memos/:id` にも専用のサービスを用意する必要があるでしょうか。
+
+:::details 本書での判断
+
+`GET /health` は決まったJSONを返すため、ハンドラーにそのまま書きます。メモの詳細も、所有者を限定したリポジトリから1件を受け取り、200か404を選ぶだけなら直接呼び出せます。第15章ではこの方法を使います。
+
+複数の保存処理をまとめる場合や、同じ判断を複数のルートで使い始めたときに、サービスにまとめる価値が出てきます。
+
+:::
