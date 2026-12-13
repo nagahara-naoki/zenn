@@ -1,0 +1,31 @@
+{
+  "name": "hono-v5-workbook",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.15.1",
+  "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@hono/zod-openapi": "1.6.4",
+    "@hono/zod-validator": "0.9.1",
+    "hono": "5.0.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.11.3",
+    "@hono/cli": "1.0.0",
+    "@types/node": "24.19.5",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vite": "8.4.2",
+    "vitest": "4.1.12",
+    "wrangler": "4.173.1"
+  },
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "workers": "vitest run --config vitest.workers.config.ts",
+    "types": "wrangler types --config workers/wrangler.jsonc worker-configuration.d.ts",
+    "check": "tsc --noEmit",
+    "ui": "vite ui",
+    "build": "vite build ui"
+  }
+}
