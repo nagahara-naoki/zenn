@@ -1,0 +1,5 @@
+{"method":"POST","path":"/memos","body":{"title":"  "},"expect":{"status":400}}
+{"method":"POST","path":"/memos","body":{"title":"買い物"},"save":{"id":".id"},"expect":{"status":201}}
+{"path":"/memos/{{id}}","expect":{"status":200}}
+{"method":"DELETE","path":"/memos/{{id}}","expect":{"status":204}}
+{"path":"/memos/{{id}}","expect":{"status":404}}

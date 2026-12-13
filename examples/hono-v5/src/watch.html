@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<title>メモの通知</title>
+<h1>最新のメモ</h1>
+<p id="notice" aria-live="polite">通知を待っています</p>
+<script>
+  const notice = document.querySelector('#notice')
+  const events = new EventSource('/events')
+  events.addEventListener('created', (event) => {
+    const memo = JSON.parse(event.data)
+    notice.textContent = memo.title + 'を追加しました'
+    events.close()
+  })
+  events.onerror = () => {
+    notice.textContent = '通知を取得できませんでした'
+    events.close()
+  }
+</script>
+</html>
